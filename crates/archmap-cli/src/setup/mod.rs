@@ -4,7 +4,7 @@ mod managed;
 mod mcp;
 mod plan;
 pub(crate) use mcp::{codex_mcp, verify_mcp};
-pub(crate) use plan::read as read_managed;
+pub(crate) use plan::{open_append, read as read_managed, read_bytes as read_managed_bytes};
 
 use super::{
     connect::{self, Client},
@@ -48,8 +48,8 @@ pub struct Options {
     /// When Claude Code or Codex has finished, write the change report and show its summary there.
     #[arg(long, requires="agents", conflicts_with_all=["remove","unprotect"])]
     report: bool,
-    /// With --report: your own test command, run each time, such as --test "npm test"
-    #[arg(long, requires = "report", value_name = "COMMAND")]
+    /// With --report: your own test command, run when files changed, such as --test "npm test"
+    #[arg(long, requires = "report", value_name = "COMMAND", value_parser = crate::test_command)]
     test: Option<String>,
     /// Stop writing the change report by itself.
     #[arg(long, requires="agents", conflicts_with_all=["remove","report"])]
@@ -304,7 +304,7 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
         if let Some(w) = &mut watch {
             w.created = mine(&made, &w.clients);
         }
-        plan.change(watched, |v| {
+        plan.change(watched.clone(), |v| {
             if v != watch_before.as_deref() {
                 return Err(plan::conflict());
             }
@@ -335,29 +335,53 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
     if let Some(selection) = &mut new {
         selection.setup = finish::setup_digests(repo, |file| plan.after(file));
     }
+    let mut stats = None;
+    if !options.preview && !removing {
+        stats = Some(guide::index::refresh(
+            view.doc, view.ws, view.path, view.bytes,
+        )?);
+        let args = [
+            "--repo",
+            repo.to_str().ok_or("UTF-8")?,
+            "--map",
+            view.path.to_str().ok_or("UTF-8")?,
+            "entry",
+        ];
+        if !mcp::probe(&args, b"", 0)?.starts_with(b"# ") {
+            return Err(say("guide-agent-probe", &[]));
+        }
+    }
+    // The index creates the state folder on first setup. Take the lock only after indexing, then recheck
+    // the original selection and retire the log under the same lock as the edit hooks.
+    let has_watch = watch.is_some() || (!reporting && prior_watch.is_some());
+    let _watch_lock = (!options.preview && (has_watch || prior_watch.is_some()))
+        .then(|| finish::lock(view, None))
+        .transpose()?;
+    if !options.preview && plan::read(&watched)? != watch_before {
+        return Err(plan::conflict());
+    }
+    let _lock = (!options.preview && (new.is_some() || before.is_some()))
+        .then(|| guard::lock(view))
+        .transpose()?;
     plan.change(chosen, |v| {
         if v != before.as_deref() {
             return Err(plan::conflict());
         }
         to_text(if new.is_some() { &new } else { &saved })
     })?;
-    let mut stats = None;
-    if !options.preview {
-        if !removing {
-            stats = Some(guide::index::refresh(
-                view.doc, view.ws, view.path, view.bytes,
-            )?);
-            let args = [
-                "--repo",
-                repo.to_str().ok_or("UTF-8")?,
-                "--map",
-                view.path.to_str().ok_or("UTF-8")?,
-                "entry",
-            ];
-            if !mcp::probe(&args, b"", 0)?.starts_with(b"# ") {
-                return Err(say("guide-agent-probe", &[]));
+    if new.is_some() || (removing && before.is_some()) {
+        // Include the old refusals in the preview and roll them back if a hook fails its probe.
+        let retire =
+            super::blocked::location(view).and_then(|path| plan.change(path, |_| Ok(None)));
+        if let Err(problem) = retire {
+            // A damaged log must not prevent a person from disconnecting the hooks.
+            if !removing {
+                return Err(problem);
             }
+            eprintln!("blocked.jsonl: {problem}");
         }
+    }
+    if !options.preview {
         plan.apply(|| {
             if fs::read(view.path).map_err(|e| e.to_string())? != view.bytes {
                 return Err(say("guide-agent-stale", &[]));
@@ -365,15 +389,12 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
             if let Some(selection) = &new {
                 verify_guard(view, selection)?;
             }
+            if has_watch {
+                finish::begin(view, prior_watch.as_ref(), watch.as_ref(), &plan.paths())?;
+            }
             Ok(())
         })?;
-        if removing || new.is_some() {
-            // Refused by a limit that no longer is.
-            super::blocked::forget(view);
-        }
-        if watch.is_some() {
-            finish::begin(view)?;
-        } else if reporting {
+        if reporting && watch.is_none() && prior_watch.is_some() {
             finish::forget(view);
         }
     }
@@ -389,9 +410,8 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
     )
 }
 
-/// Lets files in that the limit left out. The hooks read the selection each time, so nothing else changes.
-pub(crate) fn widen(view: &View, files: &[String]) -> Result<(), String> {
-    let mut selection = Selection::load(view)?.ok_or_else(|| say("guard-none", &[]))?;
+/// The caller holds the selection lock from checking the recorded refusals through this write.
+pub(crate) fn widen(view: &View, mut selection: Selection, files: &[String]) -> Result<(), String> {
     let before = to_text(&Some(&selection))?;
     for file in files {
         selection.add(view, file)?;
@@ -403,7 +423,12 @@ pub(crate) fn widen(view: &View, files: &[String]) -> Result<(), String> {
         }
         to_text(&Some(&selection))
     })?;
-    plan.apply(|| Ok(()))
+    plan.apply(|| {
+        if fs::read(view.path).map_err(|e| e.to_string())? != view.bytes {
+            return Err(say("guide-agent-stale", &[]));
+        }
+        Ok(())
+    })
 }
 
 fn edit_hook(selection: &Selection) -> Hook<'_> {

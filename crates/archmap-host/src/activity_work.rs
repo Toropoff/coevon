@@ -554,6 +554,8 @@ fn append_approval(s: &mut Session, row: &Value) {
             approval: Some(event.into()),
         };
         s.prefs.todos.push(Todo {
+            order_id: None,
+            extra: Default::default(),
             map: None,
             step: ids
                 .first()

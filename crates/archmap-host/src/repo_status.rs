@@ -1,6 +1,6 @@
 //! State of the main checkout for the status bar. A failed check never reads as a clean one.
 use crate::wake::Wake;
-use archmap_infra::git;
+use archmap_infra::changes;
 use archmap_infra::i18n::say;
 use std::{
     path::{Path, PathBuf},
@@ -32,37 +32,15 @@ pub struct RepoStatus {
 
 /// One `git status` call, so the commit and the change count describe the same moment.
 fn read(repo: &Path) -> State {
-    let raw = match git::text(
-        repo,
-        &[
-            // A background check must not contend for the index lock with the user's own Git.
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            // Count files like the Changes page. A new directory can contain
-            // many files, even when the user's default status hides them.
-            "--untracked-files=all",
-        ],
-    ) {
-        Ok(raw) => raw,
+    let status = match changes::checkout_status(repo) {
+        Ok(status) => status,
         Err(error) if error.contains("not a git repository") => return State::Unversioned,
         Err(error) => return State::Failed(error),
     };
-    let field = |name: &str| {
-        raw.lines()
-            .find_map(|line| line.strip_prefix(name))
-            .map(str::trim)
-            .filter(|value| !value.starts_with('('))
-            .map(str::to_owned)
-    };
     State::Known {
-        branch: field("# branch.head "),
-        head: field("# branch.oid ").map(|oid| oid.chars().take(7).collect()),
-        dirty: raw
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .count(),
+        branch: status.branch,
+        head: status.head.map(|oid| oid.chars().take(7).collect()),
+        dirty: status.dirty,
     }
 }
 
@@ -119,6 +97,7 @@ impl RepoStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archmap_infra::git;
 
     #[test]
     fn only_a_successful_check_can_report_a_clean_checkout() {

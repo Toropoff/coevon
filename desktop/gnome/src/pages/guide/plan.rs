@@ -4,7 +4,7 @@
 use super::{GuidePage, Show, bound, review_open, still, undoable};
 use crate::app::app;
 use crate::model::guide::{Guide, Scope};
-use crate::model::host_types::{ChatState, task_name};
+use crate::model::host_types::task_name;
 use crate::model::map::MapData;
 use crate::tr;
 use crate::tr::joined;
@@ -290,32 +290,11 @@ pub async fn explain(requested: Vec<usize>) -> bool {
         }
         topics.extend(pick.borrow().parse::<usize>());
     }
-    let chat = a.host.get::<ChatState>("chat");
-    let busy = chat.is_none_or(|c| {
-        c.live.is_some() || c.feedback_to.is_some() || !c.files.is_empty() || !c.draft.is_empty()
-    });
-    if busy || a.pages().chat.has_draft() {
-        a.open_chat(None);
-        a.message(&tr!("guide-keep-draft"), false);
-        return false;
-    }
     let ids: HashSet<String> = topics
         .iter()
         .flat_map(|&i| g.doc.groups[i].ids.iter().cloned())
         .collect();
     if ids.is_empty() {
-        return false;
-    }
-    a.select(d.sort_ids(&ids), None);
-    a.ask_about("Ask").await;
-    let ready = a.host.get::<ChatState>("chat").is_some_and(|c| {
-        c.mode == "Ask"
-            && c.live.is_none()
-            && c.draft.is_empty()
-            && c.files.is_empty()
-            && c.steps.iter().cloned().collect::<HashSet<_>>() == ids
-    });
-    if !ready || !still(&d, &g) || a.pages().chat.has_draft() {
         return false;
     }
     let mut lines = vec![tr!(
@@ -344,6 +323,6 @@ pub async fn explain(requested: Vec<usize>) -> bool {
                 format!("{} → {} {}{at}", g.name(l.from), g.name(l.to), l.label)
             }),
     );
-    a.ask("chatDraft", json!({ "text": lines.join("\n") }))
+    a.focus_chat(&d, "Ask", d.sort_ids(&ids), Some(lines.join("\n")), None)
         .await
 }

@@ -45,6 +45,14 @@ pub struct Review {
 }
 
 impl Review {
+    pub(crate) fn uses_orders(&self) -> bool {
+        self.trial.is_none() && self.proposal.is_none()
+    }
+
+    pub(crate) fn matches_orders(&self, prefs: &crate::project::Prefs) -> bool {
+        !self.uses_orders() || prefs.todos.iter().filter(|t| t.checked).eq(&self.entries)
+    }
+
     pub fn require_test(&mut self, role: &str, name: &str) -> Result<(), String> {
         let a = self
             .assignments

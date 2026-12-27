@@ -78,7 +78,7 @@ impl Index {
             .in_file(file)
             .map(|(k, v)| Function::from_row(k, v))
             .collect();
-        out.sort_by_key(|f| (f.line, f.name.clone()));
+        out.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.name.cmp(&b.name)));
         Ok(out)
     }
 

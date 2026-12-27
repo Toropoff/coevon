@@ -14,7 +14,7 @@ archmap-infra = { path = "../archmap-infra" }
 archmap-runtime = { path = "../archmap-runtime" }
 chrono = {version="0.4",default-features=false,features=["clock"]}
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 url = "2"

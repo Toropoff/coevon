@@ -20,11 +20,13 @@ import CoevonCore
     }
     struct Found: Record {
         var count = 0
+        var connectedCount: Int?
         var connected: [File] = []
         var other: [File] = []
         init() {}
         init(_ json: JSON) {
             count = json.at("count")
+            connectedCount = json.at("connectedCount")
             connected = json.at("connected")
             other = json.at("other")
         }
@@ -37,7 +39,7 @@ import CoevonCore
 
     /// All of them, with a button on each file that can be let in.
     static func card(_ d: MapData, _ found: Found) -> View {
-        let count = tr("blocked-files", ["count": found.count, "connected": found.connected.count])
+        let count = tr("blocked-files", ["count": found.count, "connected": found.connectedCount ?? found.connected.count])
         let clear = Kit.slow(.ghost, "eraser", tr("blocked-clear")) { await change(d, ["--clear"]) }
         let all = col(
             10, Kit.split(col(2, Kit.strong(tr("blocked-title")), Kit.hint(count)), clear.tipped(tr("blocked-clear-tip"))))

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.UI.Dispatching;
 
 namespace ArchMap.Model;
@@ -30,6 +31,8 @@ public sealed class HostClient : IDisposable
     readonly Dictionary<long, TaskCompletionSource<JsonElement>> waiting = [];
     readonly object gate = new();
     Process? process;
+    ChannelWriter<string>? outgoing;
+    Task? starting;
     long nextId;
     bool closing;
 
@@ -54,9 +57,19 @@ public sealed class HostClient : IDisposable
     }
 
     /// <summary>Starts the process and waits until it speaks the expected protocol.</summary>
-    public async Task StartAsync()
+    public Task StartAsync()
     {
-        if (Connected) return;
+        lock (gate)
+        {
+            if (closing) return Task.FromException(new HostError(Tr.T("host-background-service-isn-t-2")));
+            if (Connected) return Task.CompletedTask;
+            if (starting is { IsCompleted: false }) return starting;
+            return starting = StartCoreAsync();
+        }
+    }
+
+    async Task StartCoreAsync()
+    {
         var info = new ProcessStartInfo(FindExecutable())
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory,
@@ -64,24 +77,67 @@ public sealed class HostClient : IDisposable
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        var started = Process.Start(info) ?? throw new HostError(Tr.T("host-background-service-can-t"));
+        Process started;
+        try { started = Process.Start(info) ?? throw new HostError(Tr.T("host-background-service-can-t")); }
+        catch (System.ComponentModel.Win32Exception e) { throw new HostError(e.Message); }
         process = started;
         state.Clear();
+        var lines = Channel.CreateUnbounded<string>(new() { SingleReader = true });
+        outgoing = lines.Writer;
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() => WriteAsync(started, lines.Reader));
         _ = Task.Run(() => ReadAsync(started, ready));
         try { await ready.Task.WaitAsync(TimeSpan.FromSeconds(15)); }
         catch (Exception e) when (e is TimeoutException or HostError)
         {
+            lines.Writer.TryComplete();
             Kill(started);
             throw e is HostError ? e : new HostError(Tr.T("host-background-service-isn-t"));
         }
-        Connected = true;
+        lock (gate)
+        {
+            if (closing || !ReferenceEquals(process, started) || started.HasExited)
+                throw new HostError(Tr.T("host-background-service-quit-as"));
+            Connected = true;
+        }
+    }
+
+    // One writer keeps requests in order. A full pipe must never stall the
+    // window or prevent its close timeout from running.
+    async Task WriteAsync(Process source, ChannelReader<string> lines)
+    {
+        try
+        {
+            using var input = source.StandardInput;
+            await foreach (var line in lines.ReadAllAsync())
+            {
+                await input.WriteLineAsync(line);
+                await input.FlushAsync();
+            }
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            queue.TryEnqueue(() => App.Guard(() => Ended(source, e.Message)));
+        }
+    }
+
+    static async Task<string> Diagnostics(StreamReader input)
+    {
+        var tail = new StringBuilder();
+        var buffer = new char[8192];
+        int read;
+        while ((read = await input.ReadAsync(buffer)) > 0)
+        {
+            tail.Append(buffer, 0, read);
+            if (tail.Length > 64 * 1024) tail.Remove(0, tail.Length - 32 * 1024);
+        }
+        return tail.ToString().Trim();
     }
 
     async Task ReadAsync(Process source, TaskCompletionSource ready)
     {
         // Diagnostics go to stderr. Reading them keeps the pipe from filling up and blocking the host.
-        var errors = source.StandardError.ReadToEndAsync();
+        var errors = Diagnostics(source.StandardError);
         try
         {
             while (await source.StandardOutput.ReadLineAsync() is { } line)
@@ -89,9 +145,11 @@ public sealed class HostClient : IDisposable
                 JsonElement message;
                 try { message = JsonSerializer.Deserialize<JsonElement>(line); }
                 catch (JsonException) { continue; }
-                if (message.TryGetProperty("event", out var kind) && kind.GetString() == "ready")
+                if (message.ValueKind != JsonValueKind.Object) continue;
+                if (message.TryGetProperty("event", out var kind) && kind.ValueKind == JsonValueKind.String && kind.GetString() == "ready")
                 {
-                    if (message.GetProperty("protocol").GetInt32() == Protocol) ready.TrySetResult();
+                    if (message.TryGetProperty("protocol", out var protocol) && protocol.ValueKind == JsonValueKind.Number
+                        && protocol.TryGetInt32(out var version) && version == Protocol) ready.TrySetResult();
                     else ready.TrySetException(new HostError(Tr.T("host-window-background-service-are")));
                 }
                 else queue.TryEnqueue(() => App.Guard(() => { if (ReferenceEquals(process, source)) Receive(message); }));
@@ -99,19 +157,28 @@ public sealed class HostClient : IDisposable
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
         var detail = "";
-        try { detail = (await errors).Trim(); } catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+        // A child may have inherited stderr. A closed reply pipe is final.
+        try { detail = await errors.WaitAsync(TimeSpan.FromSeconds(1)); }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or TimeoutException) { }
         ready.TrySetException(new HostError(detail.Length > 0 ? detail : Tr.T("host-background-service-quit-as")));
         queue.TryEnqueue(() => App.Guard(() => Ended(source, detail)));
     }
 
     void Ended(Process source, string detail)
     {
-        if (!ReferenceEquals(process, source)) return;
-        process = null;
-        var wasConnected = Connected;
-        Connected = false;
+        bool wasConnected;
         List<TaskCompletionSource<JsonElement>> pending;
-        lock (gate) { pending = [.. waiting.Values]; waiting.Clear(); }
+        lock (gate)
+        {
+            if (!ReferenceEquals(process, source)) return;
+            process = null;
+            outgoing?.TryComplete();
+            outgoing = null;
+            wasConnected = Connected;
+            Connected = false;
+            pending = [.. waiting.Values];
+            waiting.Clear();
+        }
         // Nobody should wait for an answer that can no longer come.
         foreach (var call in pending) call.TrySetException(new HostError(Tr.T("host-background-service-disconnected-s")));
         if (wasConnected && !closing)
@@ -160,26 +227,14 @@ public sealed class HostClient : IDisposable
     /// <summary>Sends one request. The state it changes arrives before this completes.</summary>
     public async Task<JsonElement> CallAsync(string method, object? parameters = null)
     {
-        var target = process;
-        if (!Connected || target == null) throw new HostError(Tr.T("host-background-service-isn-t-2"));
         var answer = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        string line;
         lock (gate)
         {
+            if (!Connected || outgoing == null) throw new HostError(Tr.T("host-background-service-isn-t-2"));
             var id = ++nextId;
+            var line = JsonSerializer.Serialize(new { id, method, @params = parameters ?? new { } }, Json);
+            if (!outgoing.TryWrite(line)) throw new HostError(Tr.T("host-background-service-disconnected-so"));
             waiting[id] = answer;
-            line = JsonSerializer.Serialize(new { id, method, @params = parameters ?? new { } }, Json);
-            try
-            {
-                // Written inside the lock, so requests keep the order the user made them in.
-                target.StandardInput.WriteLine(line);
-                target.StandardInput.Flush();
-            }
-            catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
-            {
-                waiting.Remove(id);
-                throw new HostError(Tr.T("host-background-service-disconnected-so"));
-            }
         }
         return await answer.Task;
     }
@@ -193,9 +248,11 @@ public sealed class HostClient : IDisposable
     /// <summary>Lets the host stop its agents and record it. It keeps running just long enough to do so.</summary>
     public void Dispose()
     {
-        closing = true;
-        Connected = false;
-        try { process?.StandardInput.Close(); }
-        catch (Exception e) when (e is IOException or InvalidOperationException) { }
+        lock (gate)
+        {
+            closing = true;
+            Connected = false;
+            outgoing?.TryComplete();
+        }
     }
 }

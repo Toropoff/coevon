@@ -211,7 +211,7 @@ public final class MapData {
 
     /// The names the project gives its roles; true when they changed.
     public func setDisplayRoles(_ project: ProjectState?) -> Bool {
-        let roles = project.flatMap { samePath($0.map, path) ? $0.roles : nil } ?? Ordered()
+        let roles = project.flatMap { samePath($0.map, path) && samePath($0.repo, repo) ? $0.roles : nil } ?? Ordered()
         defer { displayRoles = roles }
         return displayRoles != roles
     }
@@ -241,6 +241,11 @@ public final class MapData {
         return inside.hasPrefix("/") ? inside : fullPath(repo + "/" + inside)
     }
     public var repo: String { doc.repo }
+    /// Storage identity only. A rebound checkout gets a separate file.
+    public var stateKey: String {
+        guard let scope = doc.resolved.stateScope, !scope.isEmpty else { return path }
+        return path + "/" + scope
+    }
     public func code(of id: String) -> [String] { step(id)?.code ?? module(id)?.code ?? [] }
 
     // MARK: Selection

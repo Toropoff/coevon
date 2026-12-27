@@ -23,9 +23,8 @@ pub(crate) struct Span {
     pub(crate) lo: u64,
     pub(crate) hi: u64,
 }
-fn walk_ast(node: tree_sitter::Node, src: &[u8], scope: &[String], out: &mut Vec<Span>) {
+fn ast_name<'a>(node: tree_sitter::Node, src: &'a [u8], assembly: bool) -> Option<(&'a str, bool)> {
     let kind = node.kind();
-    let mut names = scope.to_vec();
     let is_fn = matches!(
         kind,
         "function_definition"
@@ -38,29 +37,58 @@ fn walk_ast(node: tree_sitter::Node, src: &[u8], scope: &[String], out: &mut Vec
             | "method_definition"
             | "method_signature"
     );
-    let class = matches!(
-        kind,
-        "class_definition"
-            | "class_declaration"
-            | "struct_declaration"
-            | "record_declaration"
-            | "namespace_declaration"
-            | "interface_declaration"
-            | "trait_item"
-            | "mod_item"
-            | "impl_item"
-    );
+    let class = (assembly && kind == "internal_module")
+        || matches!(
+            kind,
+            "class_definition"
+                | "class_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "namespace_declaration"
+                | "interface_declaration"
+                | "trait_item"
+                | "mod_item"
+                | "impl_item"
+        );
     let arrow = kind == "variable_declarator"
         && node
             .child_by_field_name("value")
             .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression"));
-    if is_fn || class || arrow {
-        if let Some(name) = node
-            .child_by_field_name(if kind == "impl_item" { "type" } else { "name" })
-            .and_then(|n| n.utf8_text(src).ok())
-        {
-            names.push(name.into());
-            if is_fn || arrow {
+    if !(is_fn || class || arrow) {
+        return None;
+    }
+    let name = node
+        .child_by_field_name(if kind == "impl_item" { "type" } else { "name" })?
+        .utf8_text(src)
+        .ok()?;
+    Some((name, is_fn || arrow))
+}
+
+/// Keep just the current named ancestors. A long expression can be much
+/// deeper than the thread stack, even in a modest-sized source file.
+fn walk_ast(root: tree_sitter::Node, src: &[u8], out: &mut Vec<Span>, assembly: bool) {
+    let mut cursor = root.walk();
+    let mut names = Vec::new();
+    let mut depths = Vec::new();
+    // File-scoped C# namespaces are siblings of the declarations they own.
+    // Keep the diff reader's original spelling for existing anchor IDs.
+    if assembly {
+        let mut children = root.walk();
+        let namespace = root
+            .named_children(&mut children)
+            .find(|n| n.kind() == "file_scoped_namespace_declaration")
+            .and_then(|n| n.child_by_field_name("name"))
+            .and_then(|n| n.utf8_text(src).ok());
+        if let Some(namespace) = namespace {
+            names.push(namespace);
+        }
+    }
+    loop {
+        let node = cursor.node();
+        if let Some((name, function)) = ast_name(node, src, assembly) {
+            names.push(name);
+            depths.push(cursor.depth());
+            if function {
                 out.push(Span {
                     name: names.join("."),
                     signature_hash: None,
@@ -69,9 +97,21 @@ fn walk_ast(node: tree_sitter::Node, src: &[u8], scope: &[String], out: &mut Vec
                 });
             }
         }
-    }
-    for child in node.named_children(&mut node.walk()) {
-        walk_ast(child, src, &names, out);
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if depths.last() == Some(&cursor.depth()) {
+                names.pop();
+                depths.pop();
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 fn c_language(file: &str) -> Option<&'static str> {
@@ -87,6 +127,10 @@ fn c_language(file: &str) -> Option<&'static str> {
     }
 }
 fn parsed_symbols(file: &str, bytes: &[u8]) -> Result<Option<FileSymbols>, String> {
+    read_symbols(file, bytes, false)
+}
+
+fn read_symbols(file: &str, bytes: &[u8], assembly: bool) -> Result<Option<FileSymbols>, String> {
     let mut result = FileSymbols::default();
     if let Some(lang) = c_language(file) {
         let (defs, ok) = c_family::definitions_for_diff(bytes, lang)?;
@@ -130,9 +174,40 @@ fn parsed_symbols(file: &str, bytes: &[u8]) -> Result<Option<FileSymbols>, Strin
     if tree.root_node().has_error() {
         return Ok(None);
     }
-    walk_ast(tree.root_node(), bytes, &[], &mut result.spans);
+    walk_ast(tree.root_node(), bytes, &mut result.spans, assembly);
     Ok(Some(result))
 }
+/// Reuse the diff reader's qualified function names for assembly anchors.
+/// Non-functions and languages without a parser retain the legacy checks.
+pub(crate) fn function_names(
+    file: &str,
+    bytes: &[u8],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut names = HashMap::<String, Vec<String>>::new();
+    if let Some(symbols) = read_symbols(file, bytes, true)? {
+        let rust = Path::new(file)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+        for span in symbols.spans {
+            let name = span.name.replace("::", ".");
+            let leaf = name.rsplit('.').next().unwrap_or_default();
+            let spellings = names.entry(leaf.to_owned()).or_default();
+            // Rust impls spell out their type arguments. A map can name
+            // either Store<T>::pay or Store::pay, but not another owner.
+            if rust {
+                let owner = name
+                    .rsplit_once('.')
+                    .and_then(|(ty, _)| ty.strip_suffix('>'));
+                if let Some((base, _)) = owner.and_then(|s| s.split_once('<')) {
+                    spellings.push(format!("{base}.{leaf}"));
+                }
+            }
+            spellings.push(name);
+        }
+    }
+    Ok(names)
+}
+
 #[derive(Default)]
 struct FileSymbols {
     spans: Vec<Span>,

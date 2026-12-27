@@ -8,13 +8,14 @@ use archmap_infra::{
     assembly::{license, order, plan, take},
     facts::Index,
     map_code::{Owners, root_of},
+    map_edit,
     repo_group::file::map_of,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -27,38 +28,87 @@ const SOURCES_EVERY: Duration = Duration::from_secs(5);
 struct Baseline {
     dir: PathBuf,
     head: String,
-    dirty: BTreeSet<String>,
+    dirty: BTreeMap<String, String>,
 }
 
-fn standing_of(dir: &Path) -> (String, BTreeSet<String>) {
-    let head = archmap_infra::git::text(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
-    let dirty = archmap_infra::changes::uncommitted(dir)
-        .into_keys()
-        .collect();
-    (head, dirty)
+impl Baseline {
+    fn read(dir: &Path) -> Result<Self, String> {
+        let head = archmap_infra::git::text(dir, &["rev-parse", "--revs-only", "HEAD"])?;
+        let dirty = archmap_infra::changes::working_digests(dir, &head)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            head,
+            dirty,
+        })
+    }
+
+    fn changed(&self) -> Result<BTreeSet<String>, String> {
+        let current = Self::read(&self.dir)?;
+        let mut files: BTreeSet<_> = self
+            .dirty
+            .keys()
+            .chain(current.dirty.keys())
+            .filter(|p| current.dirty.get(*p) != self.dirty.get(*p))
+            .cloned()
+            .collect();
+        if current.head != self.head {
+            let args = if self.head.is_empty() {
+                vec!["ls-tree", "-r", "-z", "--name-only", &current.head]
+            } else {
+                vec![
+                    "diff",
+                    "--ignore-submodules=none",
+                    "--no-ext-diff",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    &self.head,
+                    &current.head,
+                    "--",
+                ]
+            };
+            let raw = archmap_infra::git::run(&self.dir, &args)?;
+            files.extend(
+                std::str::from_utf8(&raw)
+                    .map_err(|e| e.to_string())?
+                    .split_terminator('\0')
+                    .map(str::to_owned),
+            );
+        }
+        Ok(files)
+    }
 }
 
 /// What a written order hands back: its text, the files it covers in the new project, and the sources as they were.
 struct Written {
+    target: PathBuf,
+    revision: String,
     text: String,
     files: Vec<String>,
     sources: BTreeMap<String, Baseline>,
 }
 
-/// Reads a map, changes it, and writes it back whole and at once.
+/// One successful edit. The revision binds the contents to their map path.
+pub struct MapChange {
+    map: PathBuf,
+    saved: Vec<u8>,
+    expected: String,
+}
+
+/// Keep the original bytes only when this exact version was edited.
 fn change_map(
     path: &Path,
     change: impl FnOnce(&mut Value) -> Result<(), String>,
-) -> Result<(), String> {
-    let raw = std::fs::read(path).map_err(|e| say("asm-new-project-s-map", &[("e", &e)]))?;
-    let mut map: Value =
-        serde_json::from_slice(&raw).map_err(|e| say("asm-new-project-s-map-2", &[("e", &e)]))?;
-    change(&mut map)?;
-    let dir = path.parent().ok_or(say("asm-map-has-be-in", &[]))?;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut file, &map).map_err(|e| e.to_string())?;
-    file.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
+) -> Result<Option<MapChange>, String> {
+    let map = path.canonicalize().map_err(|e| e.to_string())?;
+    let saved = std::fs::read(&map).map_err(|e| say("asm-new-project-s-map", &[("e", &e)]))?;
+    let before = map_edit::revision(&map, &saved)?;
+    let expected = map_edit::mutate(&map, None, Some(&before), change, |_| Ok(()))?;
+    Ok((before != expected).then_some(MapChange {
+        map,
+        saved,
+        expected,
+    }))
 }
 
 /// Makes a new project in a folder: Git if it has none, and a map with no steps yet that will hold the plan.
@@ -84,11 +134,16 @@ pub fn new_project(folder: &Path, name: &str) -> Result<PathBuf, String> {
         "summary": say("asm-new-project-put-together", &[]),
         "sources": [], "stages": [], "modules": [], "history": [],
     });
-    std::fs::write(
-        &map,
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(folder.join("docs")).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
+    file.persist_noclobber(&map).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            say("asm-folder-already-has-map", &[])
+        } else {
+            e.to_string()
+        }
+    })?;
     Ok(map)
 }
 
@@ -101,7 +156,7 @@ pub fn add_step(
     step: &str,
     stage: Option<&str>,
     settings: &Path,
-) -> Result<String, String> {
+) -> Result<(String, Option<MapChange>), String> {
     let source_map = map_of(source_dir, settings)
         .ok_or_else(|| say("asm-has-no-map-yet", &[("source", &source)]))?;
     let raw = std::fs::read(&source_map).map_err(|e| e.to_string())?;
@@ -116,7 +171,7 @@ pub fn add_step(
         .clone();
     let commit = archmap_infra::git::text(source_dir, &["rev-parse", "HEAD"]).unwrap_or_default();
     let mut id = String::new();
-    change_map(target, |map| {
+    let edit = change_map(target, |map| {
         id = plan::add_step(
             map,
             &plan::Source {
@@ -129,7 +184,7 @@ pub fn add_step(
         )?;
         Ok(())
     })?;
-    Ok(id)
+    Ok((id, edit))
 }
 
 pub fn set_plan(
@@ -139,7 +194,7 @@ pub fn set_plan(
     add: &str,
     remove: &str,
     drop: &[String],
-) -> Result<(), String> {
+) -> Result<Option<MapChange>, String> {
     change_map(target, |map| {
         plan::set_plan(map, step, how, add, remove, drop)
     })
@@ -149,42 +204,59 @@ pub fn set_plan(
 /// so each can be undone and redone. Kept while the program runs.
 #[derive(Default)]
 pub struct History {
-    undo: Vec<(PathBuf, String, String)>,
-    redo: Vec<(PathBuf, String, String)>,
+    undo: Vec<(MapChange, String)>,
+    redo: Vec<(MapChange, String)>,
 }
 
 impl History {
-    /// Notes the map as it is, before a change described by `label`.
-    pub fn before(&mut self, map: &Path, label: String) {
-        if let Ok(text) = std::fs::read_to_string(map) {
-            self.undo.push((map.to_owned(), text, label));
+    pub fn record(&mut self, edit: Option<MapChange>, label: String) {
+        if let Some(edit) = edit {
+            self.undo.push((edit, label));
             self.redo.clear();
         }
     }
 
     fn step(
-        from: &mut Vec<(PathBuf, String, String)>,
-        to: &mut Vec<(PathBuf, String, String)>,
+        from: &mut Vec<(MapChange, String)>,
+        to: &mut Vec<(MapChange, String)>,
+        target: Option<&Path>,
     ) -> Result<String, String> {
-        let (map, text, label) = from.pop().ok_or(say("asm-there-s-no-assembly", &[]))?;
-        let now = std::fs::read_to_string(&map).map_err(|e| e.to_string())?;
-        std::fs::write(&map, text).map_err(|e| say("asm-map-couldn-t-be", &[("e", &e)]))?;
-        to.push((map, now, label.clone()));
+        let (edit, _) = from.last().ok_or(say("asm-there-s-no-assembly", &[]))?;
+        if let Some(target) = target
+            && target.canonicalize().as_ref().ok() != Some(&edit.map)
+        {
+            return Err(say("map-edit-map-was-switched-or", &[]));
+        }
+        let expected = map_edit::revision(&edit.map, &edit.saved)?;
+        let saved = map_edit::restore_snapshot(&edit.map, &edit.expected, &edit.saved)?;
+        let (edit, label) = from.pop().expect("entry checked above");
+        to.push((
+            MapChange {
+                map: edit.map,
+                saved,
+                expected,
+            },
+            label.clone(),
+        ));
         Ok(label)
     }
 
-    pub fn undo(&mut self) -> Result<String, String> {
-        Self::step(&mut self.undo, &mut self.redo)
+    pub fn undo(&mut self, target: Option<&Path>) -> Result<String, String> {
+        Self::step(&mut self.undo, &mut self.redo, target)
     }
 
-    pub fn redo(&mut self) -> Result<String, String> {
-        Self::step(&mut self.redo, &mut self.undo)
+    pub fn redo(&mut self, target: Option<&Path>) -> Result<String, String> {
+        Self::step(&mut self.redo, &mut self.undo, target)
     }
 
-    pub fn can(&self, map: &Path) -> (bool, bool) {
+    fn can(&self, revision: &str) -> (bool, bool) {
         (
-            self.undo.last().is_some_and(|(m, ..)| m == map),
-            self.redo.last().is_some_and(|(m, ..)| m == map),
+            self.undo
+                .last()
+                .is_some_and(|(edit, _)| edit.expected == revision),
+            self.redo
+                .last()
+                .is_some_and(|(edit, _)| edit.expected == revision),
         )
     }
 }
@@ -281,19 +353,14 @@ pub fn warnings(target: &Path, id: &str) -> Value {
 /// How far the new project has come: its planned steps (those taken from other repositories), how many have landed
 /// (every code location found in the new project: the file there, and the function named in it), and the first that
 /// has not. Quick: reads the map and the named files only.
-pub fn progress(target: &Path) -> Result<Value, String> {
-    let map: Value = serde_json::from_slice(&std::fs::read(target).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let folder = target
-        .parent()
-        .and_then(Path::parent)
-        .ok_or(say("asm-new-project-s-map-3", &[]))?;
+pub fn progress(target: &Path, history: &History) -> Result<Value, String> {
+    let raw = std::fs::read(target).map_err(|e| e.to_string())?;
+    let map: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let (undo, redo) = history.can(&map_edit::revision(target, &raw)?);
+    let canonical = target.canonicalize().map_err(|e| e.to_string())?;
+    let folder = Workspace::map_folder(&canonical)?;
     let root = map["root"].as_str().unwrap_or(".");
-    let base = if root == "." || root.is_empty() {
-        folder.to_owned()
-    } else {
-        folder.join(root)
-    };
+    let mut present = archmap_infra::check::assembly_anchors(folder, root);
     let mut steps = 0;
     let mut landed = 0;
     let mut next = Value::Null;
@@ -307,17 +374,7 @@ pub fn progress(target: &Path) -> Result<Value, String> {
         steps += 1;
         let here = node["code"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .all(|anchor| {
-                let (file, name) = archmap_core::anchor_text::split_anchor(anchor);
-                let Ok(text) = std::fs::read_to_string(base.join(file)) else {
-                    return false;
-                };
-                let name = name.rsplit(['.', ':']).next().unwrap_or("");
-                name.is_empty() || text.contains(name)
-            });
+            .is_some_and(|anchors| present(anchors));
         if here {
             landed += 1;
         } else if next.is_null() {
@@ -326,6 +383,7 @@ pub fn progress(target: &Path) -> Result<Value, String> {
     }
     Ok(json!({
         "project": map["project"], "steps": steps, "landed": landed, "next": next,
+        "canUndo": undo, "canRedo": redo,
     }))
 }
 
@@ -432,8 +490,15 @@ pub struct Orders {
     pub view: Value,
     /// The source repositories of the last order, as they were then. Nothing should change them while the new
     /// project is put together.
-    watch: BTreeMap<String, Baseline>,
+    watch: Arc<BTreeMap<String, Baseline>>,
+    checking: Option<mpsc::Receiver<SourceScan>>,
     looked: Option<Instant>,
+}
+
+#[derive(Default)]
+struct SourceScan {
+    changed: Vec<Value>,
+    unreadable: Vec<String>,
 }
 
 impl Orders {
@@ -452,6 +517,10 @@ impl Orders {
             wake.now();
         });
         self.pending = Some(rx);
+        // Results in flight belong to the old order even when the names match.
+        self.watch = Arc::default();
+        self.checking = None;
+        self.looked = None;
         self.view = json!({"state": "writing"});
     }
 
@@ -465,11 +534,14 @@ impl Orders {
             }
         };
         self.pending = None;
-        self.view = match done {
+        self.view = match done.and_then(|written| {
+            verify_order(&written.target, &written.revision)?;
+            Ok(written)
+        }) {
             Ok(written) => {
-                self.watch = written.sources;
+                self.watch = Arc::new(written.sources);
                 self.looked = Some(Instant::now());
-                json!({"state": "ready", "text": written.text, "files": written.files, "sourcesChanged": []})
+                json!({"state": "ready", "revision":written.revision, "text": written.text, "files": written.files, "sourcesChanged": []})
             }
             Err(e) => json!({"state": "failed", "problem": e}),
         };
@@ -477,39 +549,69 @@ impl Orders {
 
     /// How long until the source repositories are looked at again, while there are any to watch.
     pub fn next_check(&self) -> Option<Duration> {
-        (!self.watch.is_empty()).then(|| {
+        (!self.watch.is_empty() && self.checking.is_none()).then(|| {
             SOURCES_EVERY.saturating_sub(self.looked.map_or(SOURCES_EVERY, |t| t.elapsed()))
         })
     }
 
     /// Looks at the source repositories when it is time: files changed there since the order was written (new
     /// uncommitted changes, or commits made since) are said on the assembly view.
-    pub fn check_sources(&mut self) {
+    pub fn check_sources(&mut self, wake: &Wake) {
+        if let Some(rx) = &self.checking {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => SourceScan {
+                    unreadable: self.watch.keys().cloned().collect(),
+                    ..Default::default()
+                },
+            };
+            self.checking = None;
+            self.looked = Some(Instant::now());
+            self.view["sourcesChanged"] = Value::Array(result.changed);
+            if result.unreadable.is_empty() {
+                if let Some(view) = self.view.as_object_mut() {
+                    view.remove("problem");
+                }
+            } else {
+                self.view["problem"] = format!(
+                    "{} · {}",
+                    result.unreadable.join(", "),
+                    say("drill-changes-incomplete", &[])
+                )
+                .into();
+            }
+        }
         if self.next_check() != Some(Duration::ZERO) {
             return;
         }
-        self.looked = Some(Instant::now());
-        let mut changed = Vec::new();
-        for (name, base) in &self.watch {
-            let (head, dirty) = standing_of(&base.dir);
-            let mut files: BTreeSet<String> = dirty.difference(&base.dirty).cloned().collect();
-            if !base.head.is_empty() && head != base.head {
-                let range = format!("{}..{}", base.head, head);
-                if let Ok(names) = archmap_infra::git::text(
-                    &base.dir,
-                    &["-c", "core.quotePath=false", "diff", "--name-only", &range],
-                ) {
-                    files.extend(names.lines().map(str::to_owned));
+        let (tx, rx) = mpsc::channel();
+        let watch = self.watch.clone();
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            let mut result = SourceScan::default();
+            for (name, base) in watch.iter() {
+                match base.changed() {
+                    Ok(files) if files.is_empty() => {}
+                    Ok(files) => result.changed.push(json!({"name": name, "files": files})),
+                    Err(_) => result.unreadable.push(name.clone()),
                 }
             }
-            if !files.is_empty() {
-                changed.push(json!({"name": name, "files": files}));
-            }
-        }
-        if self.view.is_object() && self.view["sourcesChanged"] != json!(changed) {
-            self.view["sourcesChanged"] = json!(changed);
-        }
+            let _ = tx.send(result);
+            wake.now();
+        });
+        self.checking = Some(rx);
     }
+}
+
+/// The map may have been edited or switched while a worker or window was
+/// preparing a reply. The revision covers both its path and its exact bytes.
+pub fn verify_order(path: &Path, revision: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if map_edit::revision(path, &bytes)? != revision {
+        return Err(say("map-edit-map-was-switched-or", &[]));
+    }
+    Ok(())
 }
 
 fn write_order(
@@ -518,6 +620,7 @@ fn write_order(
     settings: &Path,
 ) -> Result<Written, String> {
     let raw = std::fs::read(target).map_err(|e| e.to_string())?;
+    let revision = map_edit::revision(target, &raw)?;
     let map: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let steps: Vec<Value> = map["stages"]
         .as_array()
@@ -542,6 +645,7 @@ fn write_order(
     }
     let mut read: BTreeMap<String, Read> = BTreeMap::new();
     let mut takes = Vec::new();
+    let mut watched = BTreeMap::new();
     for step in &steps {
         let name = step["from"]["source"]
             .as_str()
@@ -551,6 +655,11 @@ fn write_order(
             let dir = sources
                 .get(&name)
                 .ok_or_else(|| say("asm-source-isn-t-in", &[("name", &name)]))?;
+            // Capture the source before the map, code index and license
+            // are read. Edits made while writing must not become the baseline.
+            if dir.join(".git").try_exists().map_err(|e| e.to_string())? {
+                watched.insert(name.clone(), Baseline::read(dir)?);
+            }
             let map_path =
                 map_of(dir, settings).ok_or_else(|| say("asm-has-no-map", &[("name", &name)]))?;
             let doc: archmap_core::MapDocument =
@@ -609,10 +718,7 @@ fn write_order(
         .collect();
     let files: usize = read.values().map(|r| r.files).sum();
     let project = map["project"].as_str().unwrap_or("新项目");
-    let folder = target
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+    let folder = Workspace::map_folder(target)?.to_string_lossy();
     let check = format!("coevon --map \"{}\" check", target.display());
     let mut text = order::write(project, &folder, &modules, files, &check);
     // Two modules bringing the same file: settled before anything is copied.
@@ -642,23 +748,149 @@ fn write_order(
         .iter()
         .flat_map(|(_, took)| took.functions.keys().cloned())
         .collect();
-    let watched = read
-        .iter()
-        .map(|(name, r)| {
-            let (head, dirty) = standing_of(&r.dir);
-            (
-                name.clone(),
-                Baseline {
-                    dir: r.dir.clone(),
-                    head,
-                    dirty,
-                },
-            )
-        })
-        .collect();
+    for base in watched.values() {
+        if !base.changed()?.is_empty() {
+            return Err(say("check-source-changed", &[]));
+        }
+    }
     Ok(Written {
+        target: target.to_owned(),
+        revision,
         text,
         files: covered.into_iter().collect(),
         sources: watched,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archmap_infra::git;
+
+    fn fixture() -> (tempfile::TempDir, Orders) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let run = |args: &[&str]| git::run(dir, args).unwrap();
+        run(&["init", "-qb", "main"]);
+        run(&["config", "core.hooksPath", ".git/hooks"]);
+        std::fs::write(dir.join("原件.txt"), "tracked").unwrap();
+        run(&["add", "."]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        std::fs::write(dir.join("原件.txt"), "draft").unwrap();
+        std::fs::write(dir.join("not yet added.txt"), "draft").unwrap();
+        let source = Baseline::read(dir).unwrap();
+        let orders = Orders {
+            watch: Arc::new(BTreeMap::from([("engine".to_owned(), source)])),
+            view: json!({"state":"ready","sourcesChanged":[]}),
+            ..Default::default()
+        };
+        (temp, orders)
+    }
+
+    fn check(orders: &mut Orders) -> Value {
+        orders.looked = Some(Instant::now() - SOURCES_EVERY);
+        let (_, rx, wake) = Wake::channel();
+        orders.check_sources(&wake);
+        assert!(orders.next_check().is_none());
+        rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        orders.check_sources(&wake);
+        assert!(orders.next_check().is_some());
+        orders.view["sourcesChanged"].clone()
+    }
+
+    #[test]
+    fn a_failed_source_does_not_hide_healthy_sources_and_recovers_on_retry() {
+        let (temp, mut orders) = fixture();
+        let mut missing = orders.watch["engine"].clone();
+        missing.dir = temp.path().join("missing");
+        Arc::make_mut(&mut orders.watch).insert("offline".into(), missing);
+        std::fs::write(temp.path().join("worker.rs"), "new").unwrap();
+        let expected = json!([{"name":"engine", "files":["worker.rs"]}]);
+        assert_eq!(check(&mut orders), expected);
+        assert!(orders.view["problem"].as_str().unwrap().contains("offline"));
+        Arc::make_mut(&mut orders.watch).remove("offline");
+        assert_eq!(check(&mut orders), expected);
+        assert!(orders.view.get("problem").is_none());
+    }
+
+    #[test]
+    fn an_order_completed_before_an_external_edit_cannot_be_published_after_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("plan.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let revision = map_edit::revision(&target, b"{}").unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Written {
+            target: target.clone(),
+            revision,
+            text: "old".into(),
+            files: vec!["old.py".into()],
+            sources: BTreeMap::new(),
+        }))
+        .unwrap();
+        let mut orders = Orders {
+            pending: Some(rx),
+            ..Default::default()
+        };
+        std::fs::write(&target, b"[]").unwrap();
+        orders.poll();
+        assert_eq!(orders.view["state"], "failed");
+        assert!(orders.view.get("files").is_none());
+        assert!(orders.view.get("text").is_none());
+    }
+
+    #[test]
+    fn a_new_order_discards_old_source_results_even_if_writing_fails() {
+        let (temp, mut orders) = fixture();
+        let (tx, rx) = mpsc::channel();
+        orders.checking = Some(rx);
+        tx.send(SourceScan {
+            unreadable: vec!["old".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let (_, signals, wake) = Wake::channel();
+        orders.start(
+            temp.path().join("missing.json"),
+            BTreeMap::new(),
+            temp.path().into(),
+            &wake,
+        );
+        signals.recv_timeout(Duration::from_secs(15)).unwrap();
+        orders.poll();
+        orders.check_sources(&wake);
+        assert_eq!(orders.view["state"], "failed");
+        assert!(orders.view.get("sourcesChanged").is_none());
+        assert!(orders.next_check().is_none());
+    }
+
+    #[test]
+    fn assembly_detects_further_edits_to_preexisting_drafts_and_restores() {
+        let (temp, mut orders) = fixture();
+        assert_eq!(check(&mut orders), json!([]));
+        for file in ["原件.txt", "not yet added.txt"] {
+            let path = temp.path().join(file);
+            std::fs::write(&path, "other").unwrap();
+            assert_eq!(
+                check(&mut orders),
+                json!([{"name":"engine","files":[file]}])
+            );
+            std::fs::write(&path, "draft").unwrap();
+            assert_eq!(check(&mut orders), json!([]));
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                check(&mut orders),
+                json!([{"name":"engine","files":[file]}])
+            );
+            std::fs::write(&path, "draft").unwrap();
+        }
+    }
 }

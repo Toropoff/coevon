@@ -103,11 +103,10 @@ impl Review {
         if revision != p.revision {
             return Err(say("dispatch-prepare-map-has-changed-open", &[]));
         }
-        let dirty = !git::run(
-            &repo,
-            &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
-        )?
-        .is_empty();
+        if proposal.is_none() {
+            p.check_orders(prefs)?;
+        }
+        let dirty = !git::is_clean(&repo)?;
         let team = team(&p.doc)?;
         let entries = match proposal {
             Some(index) => prefs.chat.dispatch_entries(index, &prefs.todos)?,

@@ -309,6 +309,7 @@ changes-title = Modifications
 changes-reading = Lecture du code
 changes-reading-said = Une fois le dépôt lu, ses modifications non commitées s'affichent ici, par étape. Pour un grand dépôt, comptez quelques dizaines de secondes.
 changes-unseen = Les modifications ne peuvent pas être affichées pour l'instant
+drill-changes-incomplete = Certaines modifications peuvent manquer. Coevon réessaiera automatiquement.
 changes-none = Aucune modification pour l'instant
 changes-none-said = Quand vous ou un agent (Claude Code, Codex, Cursor…) modifiez du code dans ce dépôt sans créer de commit, cela s'affiche ici en quelques secondes et l'étape est marquée comme modifiée sur la carte.
 changes-sub = { $files ->
@@ -2825,6 +2826,10 @@ pmaps-can-t-save-map = Impossible d'enregistrer l'ébauche de la carte
 
 ## Repo group (service)
 rgroup-repository-set-map-only = Ce dépôt est réglé sur carte seulement : son code n'est pas lu, il ne peut donc pas être vu ici. Décochez « Carte seulement » dans le groupe de dépôts.
+rgroup-system-stale = Le groupe ou une carte a changé pendant la création de la carte du système. Relancez la création.
+rgroup-empty-member = Chaque dépôt du groupe doit avoir un nom.
+rgroup-changed = Le groupe de dépôts a changé ailleurs. Rouvrez la fenêtre et réessayez.
+rgroup-already-here = Ce dépôt est déjà ici ou occupé.
 rgroup-repo-group-couldn-t = Le groupe de dépôts n'a pas pu être enregistré : { $e }
 rgroup-repo-group-file-couldn = Le fichier du groupe de dépôts n'a pas pu être enregistré : { $e }
 rgroup-repo-group-file-can = Ce fichier de groupe de dépôts est illisible : { $e }
@@ -2907,6 +2912,13 @@ hsession-older-project-preferences-couldn = Les anciennes préférences du proje
 hsession-project-preferences-couldn-t = Les préférences du projet n'ont pas pu être lues : { $e }
 hsession-map-activity-waiting-for = L'activité de carte en attente de validation est illisible : { $e }
 hsession-recent-projects-couldn-t = Les projets récents n'ont pas pu être enregistrés : { $e }
+window-state-unsaved = Des modifications de cette carte ne sont pas enregistrées
+window-state-conflict = Une autre fenêtre a modifié le même ordre ou la même commande de test. La version enregistrée est intacte. Annulez pour copier vos modifications.
+window-state-unavailable = Les paramètres de la fenêtre de cette carte n’ont pas pu être enregistrés. Vérifiez l’accès au fichier ou annulez pour copier vos modifications.
+window-state-discard = Abandonner les modifications non enregistrées
+hsession-orders-changed = Les tâches sélectionnées ont changé. Vérifiez la liste mise à jour avant de continuer.
+hsession-uncertain-target = Le code de { $id } a changé d’emplacement. Conservez vos notes, retirez l’ancienne référence et sélectionnez à nouveau la cible.
+hsession-preferences-conflict = Une autre fenêtre a modifié les mêmes données. Copiez les modifications à conserver. Rouvrez la carte actuelle pour abandonner les modifications non enregistrées.
 hsession-project-preferences-couldn-t-2 = Les préférences du projet n'ont pas pu être enregistrées : { $e }
 hsession-task-can-t-be = Cette tâche est introuvable ; actualisez la liste des tâches.
 hsession-project-s-tasks-couldn = Les tâches du projet n'ont pas pu être lues ; actualisez et réessayez
@@ -2952,6 +2964,7 @@ next-can-be-reviewed-once = Elle pourra être validée une fois que chaque phase
 
 ## Service: map_updates
 map-updates-map-update-agent-handed = La mise à jour de la carte remise par l'agent contient des éléments que l'application ne sait pas lire. Demandez à l'agent de lancer la vérification et de corriger jusqu'à ce qu'elle réussisse, puis de la remettre.
+map-updates-changed = La carte ou la mise à jour proposée a changé. Vérifiez de nouveau le contenu.
 map-updates-no-map-update-waiting = Aucune mise à jour de la carte n'attend de validation
 map-updates-after-accepting-map-check = Après acceptation, la vérification de la carte échoue : { $first }
 map-updates-map-update-agent-handed-2 = La mise à jour de la carte remise par l'agent n'est pas un JSON complet ; il y a une erreur près de la ligne { $line }. Demandez à l'agent de la corriger, puis de la remettre.
@@ -3292,7 +3305,7 @@ integration-external-map-s-review = La validation de la carte externe a expiré
 integration-task-branch-has-moved = La branche de la tâche s'est écartée de la base figée
 integration-worktree-changed-before-committing = Le worktree a changé avant le commit
 integration-files-changed-after-staging = Des fichiers ont changé après l'indexation ; revérifiez
-integration-commit-hook-changed-content = Un hook de commit a modifié le contenu ; il faut le revérifier
+integration-commit-hook-changed-content = Le contenu ou l’historique du commit diffère de ce qui a été vérifié. Vérifiez-le à nouveau avant la fusion.
 integration-committed-but-task-worktree = Commit créé, mais le worktree de la tâche a encore des modifications
 integration-git-checkout-filter-would = Un filtre d'extraction Git modifierait le contenu vérifié de { $file } ; revérifiez-le sous la forme de la copie de travail cible
 integration-target-workspace-s-file = Le contenu des fichiers de l'espace de travail cible doit être revérifié. { $path }
@@ -3732,8 +3745,9 @@ evidence-decision-record-can-t = L'enregistrement de décision est introuvable
 
 ## Library: worktree
 worktree-dispatch-needs-clean-git = La répartition demande un espace de travail Git propre ; créez un commit ou mettez les modifications de côté (stash) d'abord.
-worktree-git-merge-or-rebase = Une fusion ou un rebase Git est encore en cours
+worktree-git-operation-in-progress = Une opération Git est en cours ({ $state }). Vérifiez git status avant de continuer.
 worktree-needs-root-folder-git = Demande le dossier racine d'un espace de travail Git
+worktree-external-name-collision = Le fichier modifié @external-map du dépôt porte le même nom que le marqueur de la carte externe. Laissez ce fichier inchangé pour cette tâche.
 worktree-map-isn-t-committed = La carte n'est pas commitée dans Git
 worktree-task-folder-must-be = Le dossier de la tâche doit être hors de l'espace de travail
 worktree-map-path-has-no = Le chemin de la carte n'a pas de nom de fichier
@@ -4747,6 +4761,7 @@ viewer-report-scope-out = { $count ->
 }
 viewer-report-scope-none = Aucune limite n’a été fixée : impossible d’en juger. Ajoutez --allow avec un fichier ou un dossier.
 viewer-report-scope-stale = La limite enregistrée ne correspond plus à la carte : impossible d’en juger. Choisissez à nouveau les fonctionnalités autorisées.
+viewer-report-split-index = La version indexée de ces fichiers diffère de la copie de travail. Les tests utilisent la copie de travail. Vérifiez l’index avant de créer le commit.
 viewer-report-test = Le test a-t-il réussi ?
 viewer-report-test-none = Aucun test n’a été exécuté : rien ne montre que cela fonctionne. Ajoutez --test "votre commande de test".
 viewer-report-test-ok = Réussi : { $command } ({ $seconds } s)
@@ -4782,6 +4797,7 @@ finish-files = { $count ->
 }
 finish-test = Votre test : { $result }
 finish-no-test = Aucun test n’a été lancé.
+finish-during-test = Ces fichiers ont changé pendant le test. Les modifications encore présentes seront examinées au prochain arrêt.
 finish-page = Rapport complet : { $path }
 finish-failed = Coevon n’a pas pu écrire le rapport : { $problem }
 finish-too-long = c’était trop long pour ce projet. Lancez coevon report vous-même.

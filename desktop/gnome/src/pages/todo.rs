@@ -29,6 +29,9 @@ pub struct Todo {
     on_history: Cell<bool>,
     shown: Cell<usize>,
     notes: Rc<RefCell<HashMap<String, Area>>>,
+    pending: RefCell<std::collections::BTreeMap<(String, bool), String>>,
+    syncing_note: Cell<bool>,
+    writing: futures_util::lock::Mutex<()>,
     sending: Cell<bool>,
 }
 
@@ -45,6 +48,24 @@ fn targets(t: &TodoItem) -> Vec<String> {
     } else {
         vec![t.step.clone()]
     }
+}
+
+// A form can be rebuilt or the window closed before the debounce timer.
+fn watch_edit(area: &Area, key: &str, files: bool) {
+    let field = (key.to_owned(), files);
+    if let Some(value) = app().pages().todo.pending.borrow().get(&field) {
+        area.set_text(value);
+    }
+    area.on_change(move |text| {
+        let a = app();
+        let todo = &a.pages().todo;
+        if !todo.syncing_note.get() {
+            todo.pending.borrow_mut().insert(field.clone(), text);
+        }
+    });
+    forms::keep(area, files, |_| {
+        Box::pin(async { app().pages().todo.save_edits().await })
+    });
 }
 
 fn card(
@@ -87,8 +108,12 @@ fn card(
             item = name.as_str()
         ))]);
         kit::tip(&b, &tr!("todo-place-tip"));
+        let problem = t.target_problem.clone();
         b.connect_clicked(move |_| {
             let a = app();
+            if let Some(issue) = &problem {
+                return a.message(issue, true);
+            }
             match ids.iter().find(|id| a.data().is_some_and(|d| d.has(id))) {
                 Some(id) => {
                     a.select(ids.clone(), Some(id));
@@ -130,6 +155,16 @@ fn card(
             let t = own.clone();
             go(async move {
                 let a = app();
+                if !a.pages().todo.save_edits().await {
+                    return;
+                }
+                let Some(t) = a
+                    .host
+                    .get::<TodoState>("todos")
+                    .and_then(|state| state.items.into_iter().find(|item| item.key == t.key))
+                else {
+                    return;
+                };
                 let asks = !t.note.trim().is_empty() || t.work.is_some();
                 if !asks
                     || a.confirm(
@@ -213,15 +248,7 @@ fn card(
                 "todo-note-name",
                 item = name.as_str()
             ))]);
-        let key = t.key.clone();
-        forms::keep(&area, false, move |text| {
-            let key = key.clone();
-            Box::pin(async move {
-                app()
-                    .ask("editTodo", json!({ "key": key, "note": text }))
-                    .await
-            })
-        });
+        watch_edit(&area, t.note_key.as_deref().unwrap_or(&t.key), false);
         all.append(&area.root);
         notes.borrow_mut().insert(t.key.clone(), area);
     } else {
@@ -251,15 +278,7 @@ fn card(
                 area.view.set_monospace(true);
                 area.view
                     .update_property(&[gtk::accessible::Property::Label(&said)]);
-                let key = key.clone();
-                forms::keep(&area, true, move |text| {
-                    let key = key.clone();
-                    Box::pin(async move {
-                        app()
-                            .ask("todoFiles", json!({ "key": key, "files": text }))
-                            .await
-                    })
-                });
+                watch_edit(&area, &key, true);
                 area.root.upcast()
             },
         ));
@@ -315,9 +334,10 @@ fn side(t: &TodoState, strict: bool, team: bool) -> gtk::Widget {
         "emblem-documents-symbolic",
         &tr!("todo-review"),
         || async {
-            app()
-                .ask("prepareReview", json!({ "proposal": null }))
-                .await
+            app().pages().todo.save_edits().await
+                && app()
+                    .ask("prepareReview", json!({ "proposal": null, "revision": app().host.get::<TodoState>("todos").and_then(|v|v.revision) }))
+                    .await
         },
     ));
     start.set_sensitive(some && !t.preparing);
@@ -375,7 +395,7 @@ impl Todo {
         let (head, cards, side, other) =
             (Keyed::new(0), Keyed::new(8), Keyed::new(0), Keyed::new(8));
         cards.root.set_hexpand(true);
-        let both = row![16; &cards.root];
+        let both = kit::panel_grid(&cards.root, 16);
         let body = kit::beside(&both, &both, &side.root, 320, 1120, 820.0);
         let parts = gtk::Stack::new();
         parts.add_named(&body, Some("list"));
@@ -397,6 +417,9 @@ impl Todo {
             on_history: Cell::new(false),
             shown: Cell::new(40),
             notes: Default::default(),
+            pending: Default::default(),
+            syncing_note: Cell::new(false),
+            writing: Default::default(),
             sending: Cell::new(false),
         }
     }
@@ -516,8 +539,15 @@ impl Todo {
         );
         for t in &todos.items {
             let area = self.notes.borrow().get(&t.key).cloned();
-            if let Some(area) = area.filter(|a| !a.view.has_focus() && a.text() != t.note) {
+            if let Some(area) = area.filter(|a| !a.view.has_focus() && a.text() != t.note)
+                && !self
+                    .pending
+                    .borrow()
+                    .contains_key(&(t.note_key.as_ref().unwrap_or(&t.key).clone(), false))
+            {
+                self.syncing_note.set(true);
                 area.set_text(&t.note);
+                self.syncing_note.set(false);
             }
         }
         let version = version!(
@@ -576,27 +606,67 @@ impl Todo {
         self.other.show(rows);
     }
 
+    pub fn pending_edits(&self) -> bool {
+        !self.pending.borrow().is_empty()
+    }
+    pub fn discard_edits(&self) {
+        self.pending.borrow_mut().clear();
+    }
+    pub async fn save_edits(&self) -> bool {
+        let _writing = self.writing.lock().await;
+        let a = app();
+        while self.pending_edits() {
+            if !a.host.connected() {
+                return false;
+            }
+            let updates = self.pending.borrow().clone();
+            for ((key, files), text) in &updates {
+                let ok = if *files {
+                    a.ask("todoFiles", json!({"key":key,"files":text})).await
+                } else {
+                    a.ask("editTodo", json!({"key":key,"note":text})).await
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            if !a.ask("savePreferences", Value::Null).await {
+                return false;
+            }
+            self.pending
+                .borrow_mut()
+                .retain(|field, text| updates.get(field) != Some(text));
+        }
+        true
+    }
+
     pub fn copy_selected(&self) {
         go(async { app().pages().todo.copy(false).await });
     }
     async fn copy(&self, to_team: bool) {
+        if !self.save_edits().await {
+            return;
+        }
         let a = app();
-        let items: Vec<TodoItem> = a
-            .host
-            .get::<TodoState>("todos")
-            .unwrap_or_default()
-            .items
-            .into_iter()
-            .filter(|t| t.checked)
-            .collect();
+        let shown = a.host.get::<TodoState>("todos").unwrap_or_default();
+        let revision = shown.revision;
+        let items: Vec<TodoItem> = shown.items.into_iter().filter(|t| t.checked).collect();
+        if let Some(issue) = items.iter().find_map(|t| t.target_problem.as_deref()) {
+            return a.message(issue, true);
+        }
         let Some(d) = a.data().filter(|_| !items.is_empty()) else {
             return a.message(&tr!("todo-pick-first"), true);
         };
+        let Some(order) = a.call("copyTodos", json!({"revision":revision})).await else {
+            return;
+        };
+        if !a.data().is_some_and(|now| Rc::ptr_eq(&now, &d))
+            || a.host.get::<TodoState>("todos").and_then(|v| v.revision) != revision
+        {
+            return;
+        }
         let n = items.len();
         let (order, ids, said) = if items.iter().any(|t| t.work.is_some()) {
-            let Some(order) = a.call("copyTodos", Value::Null).await else {
-                return;
-            };
             (
                 order.as_str().unwrap_or("").to_owned(),
                 items.iter().flat_map(targets).collect::<Vec<_>>(),
@@ -622,7 +692,7 @@ impl Todo {
         };
         if to_team {
             if !self.sending.replace(true) {
-                team::send(&order).await;
+                team::send(&order, revision.as_deref()).await;
                 self.sending.set(false);
             }
             return;
@@ -639,6 +709,9 @@ impl Todo {
 
 async fn clear_all() {
     let a = app();
+    if !a.pages().todo.save_edits().await {
+        return;
+    }
     let keys: Vec<String> = a
         .host
         .get::<TodoState>("todos")

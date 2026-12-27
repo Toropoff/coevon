@@ -137,33 +137,29 @@ pub fn redraw_place(p: &Project) -> Result<(Workspace, String, PathBuf), String>
     Ok((ws, name, p.path.clone()))
 }
 
-/// Writes a first map over a map that still has no steps; one that got steps meanwhile is left as it is.
-pub fn replace_empty(target: &Path, draft: &Value) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or(say("pmaps-choose-where-map-file", &[]))?;
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|_| say("pmaps-can-t-make-map-2", &[]))?;
-    serde_json::to_writer_pretty(&mut tmp, &draft)
-        .map_err(|_| say("pmaps-can-t-write-map", &[]))?;
-    tmp.write_all(b"\n")
-        .and_then(|_| tmp.as_file().sync_all())
-        .map_err(|_| say("pmaps-can-t-write-map", &[]))?;
-    let now: Value = fs::read(target)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or(say("pmaps-can-t-save-map", &[]))?;
-    let has_steps = now["stages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|s| s["nodes"].as_array().is_some_and(|n| !n.is_empty()));
-    if has_steps {
-        return Err(say("pmaps-map-has-steps-now", &[]));
-    }
-    tmp.persist(target)
-        .map_err(|_| say("pmaps-can-t-save-map", &[]))?;
-    Ok(())
+/// A redraw can outlive both an edit to an empty map and a switch to
+/// another project. Use the revision captured before the worker started
+/// and the same lock and last-moment checks as other map editors.
+pub fn replace_empty(target: &Path, revision: &str, draft: Value) -> Result<(), String> {
+    archmap_infra::map_edit::mutate(
+        target,
+        None,
+        Some(revision),
+        |now| {
+            if now["stages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|s| s["nodes"].as_array().is_some_and(|n| !n.is_empty()))
+            {
+                return Err(say("pmaps-map-has-steps-now", &[]));
+            }
+            *now = draft;
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .map(|_| ())
 }
 
 /// Writes a new map at a place `place` chose, unless someone took the place or gave the repository a map meanwhile.
@@ -397,11 +393,25 @@ mod tests {
             r#"{"schema": 2, "project": "p", "stages": [], "modules": []}"#,
         )
         .unwrap();
-        replace_empty(&target, &draft).unwrap();
+        let revision =
+            || archmap_infra::map_edit::revision(&target, &fs::read(&target).unwrap()).unwrap();
+        let before = revision();
+        let empty = fs::read(&target).unwrap();
+        let edit = String::from_utf8(empty.clone())
+            .unwrap()
+            .replace("\"p\"", "\"q\"");
+        fs::write(&target, &edit).unwrap();
+        assert!(replace_empty(&target, &before, draft.clone()).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), edit);
+        fs::write(&target, empty).unwrap();
+        replace_empty(&target, &before, draft).unwrap();
         let now: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
         assert_eq!(now["stages"][0]["nodes"][0]["id"], "A1");
         let other = json!({"schema": 2, "project": "p", "stages": []});
-        assert!(replace_empty(&target, &other).is_err(), "it has steps now");
+        assert!(
+            replace_empty(&target, &revision(), other).is_err(),
+            "it has steps now"
+        );
         let kept: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
         assert_eq!(kept, now);
         assert_eq!(

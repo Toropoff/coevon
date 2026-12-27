@@ -103,7 +103,7 @@ impl Team {
         let (intro, tools) = (Keyed::new(12), Keyed::new(0));
         let left = col![10; &tools.root, kit::scroll_code(&canvas, 0)];
         left.set_hexpand(true);
-        let both = row![16; left];
+        let both = kit::panel_grid(&left, 16);
         let config = col![12; &intro.root, &problems, &both];
         let page = kit::beside(&config, &both, &editor, 310, 1200, 800.0);
         let parts = gtk::Stack::new();
@@ -1055,7 +1055,7 @@ async fn merge(run: String) {
 }
 
 /// Hands an order to the team, after the person has seen who would work on it and what it costs.
-pub async fn send(order: &str) {
+pub async fn send(order: &str, revision: Option<&str>) {
     let a = app();
     let repo = super::todo::repo();
     let read = || async {
@@ -1112,7 +1112,7 @@ pub async fn send(order: &str) {
     }
     if a.ask(
         "teamRunTodos",
-        json!({ "order": order, "expectedConfig": config }),
+        json!({ "order": order, "expectedConfig": config, "revision": revision }),
     )
     .await
     {

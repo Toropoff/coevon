@@ -7,7 +7,7 @@ use crate::model::activity::{self, ActivitySnapshot};
 use crate::model::guide::Guide;
 use crate::model::host_types::*;
 use crate::model::map::{Basket, MapData, split_anchor};
-use crate::model::state::{MapState, WindowState};
+use crate::model::state::{MapState, StateError, WindowState};
 use crate::model::{file_name, full, same_path};
 use crate::pages::Pages;
 use crate::ui::kit::{self, Timer, go};
@@ -53,6 +53,8 @@ pub struct App {
     pub host: Rc<Host>,
     pub choices: RefCell<WindowState>,
     pub state: RefCell<MapState>,
+    saved_state: RefCell<MapState>,
+    checking_close: Cell<bool>,
     pub picked: RefCell<Picked>,
     pub launch: RefCell<Launch>,
     data: RefCell<Option<Rc<MapData>>>,
@@ -67,7 +69,9 @@ pub struct App {
     first: Cell<bool>,
     new_module: RefCell<Option<String>>,
     host_revision: RefCell<Option<String>>,
-    shared: RefCell<Option<String>>,
+    connecting: futures_util::lock::Mutex<()>,
+    opening: futures_util::lock::Mutex<()>,
+    shared: RefCell<Option<(String, String)>>,
     last_activity: RefCell<Option<String>>,
     watched: RefCell<(String, Vec<gio::FileMonitor>)>,
     pub lost: RefCell<Option<String>>,
@@ -128,6 +132,8 @@ pub fn start(gtk_app: &adw::Application, launch: Launch) {
         host: Default::default(),
         choices: RefCell::new(choices),
         state: Default::default(),
+        saved_state: Default::default(),
+        checking_close: Cell::new(false),
         picked: Default::default(),
         launch: RefCell::new(launch.clone()),
         data: Default::default(),
@@ -141,6 +147,8 @@ pub fn start(gtk_app: &adw::Application, launch: Launch) {
         first: Cell::new(true),
         new_module: Default::default(),
         host_revision: Default::default(),
+        connecting: Default::default(),
+        opening: Default::default(),
         shared: Default::default(),
         last_activity: Default::default(),
         watched: Default::default(),
@@ -329,44 +337,71 @@ impl App {
     // ------------------------------------------------------------ opening
 
     pub async fn open_map(self: &Rc<Self>, path: &str, repo: Option<&str>, in_host: bool) {
+        self.open_target(path, repo, in_host, None).await;
+    }
+    pub(crate) async fn open_target(
+        self: &Rc<Self>,
+        path: &str,
+        repo: Option<&str>,
+        in_host: bool,
+        history: Option<usize>,
+    ) {
+        let _opening = self.opening.lock().await;
+        if self.close_confirmed.get() {
+            return;
+        }
         let mut p = full(path);
         if p.is_dir() {
             p = p.join("docs/arch-map.json");
         }
         let p = p.to_string_lossy().into_owned();
-        if self.map().is_some() {
-            self.pages().chat.save_draft();
-            self.save();
-        }
-        self.last_activity.borrow_mut().take();
-        self.new_module.borrow_mut().take();
         let repo = repo
             .filter(|r| !r.trim().is_empty())
             .map(|r| full(r).to_string_lossy().into_owned());
+        let mut in_host = in_host;
+        if let Some(previous) = self.map() {
+            if let Some(problem) = self.save_problem()
+                && !self.discard_state(&problem).await
+            {
+                if in_host {
+                    self.open_in_host(&previous).await;
+                }
+                return;
+            }
+            if !in_host
+                && !self.host.connected()
+                && (self.pages().chat.pending_draft() || self.pages().todo.pending_edits())
+                && !self
+                    .discard_state(&tr!("host-background-service-isn-t-2"))
+                    .await
+            {
+                return;
+            }
+            if !in_host && self.host.connected() {
+                if !self.pages().todo.save_edits().await
+                    || !self.pages().chat.save_now(false).await
+                    || !self.select_project(&p, repo.as_deref()).await
+                {
+                    return;
+                }
+                self.pages().chat.accept_project();
+                in_host = true;
+            }
+        }
+        self.last_activity.borrow_mut().take();
+        self.new_module.borrow_mut().take();
         *self.opened.borrow_mut() = Some((p.clone(), repo.clone()));
-        self.trail.borrow_mut().step(&p, repo.as_deref());
+        self.trail.borrow_mut().step(&p, repo.as_deref(), history);
         *self.data.borrow_mut() = None;
         *self.picked.borrow_mut() = Picked::default();
         activity::set_preview(None);
         activity::set_filter(None);
         activity::clear_drafts();
         self.pages().guide.clear();
-        let mut state = MapState::load(&p);
-        let launch = self.launch.borrow().clone();
-        state.details |= launch.agent;
-        let first_view = if launch.select.is_some() || launch.trace.is_some() {
-            "graph".into()
-        } else {
-            state.view.clone()
-        };
-        *self.state.borrow_mut() = state;
+        self.timers().save.stop();
+        self.pages().todo.discard_edits();
+        *self.state.borrow_mut() = MapState::default();
         self.first.set(true);
-        if launch.view.is_none() {
-            self.go_to(&first_view);
-        }
-        if launch.agent {
-            self.chrome().set_tab("chat");
-        }
         let load = self.reload(false);
         let host = async {
             if !self.host.connected() {
@@ -407,6 +442,15 @@ impl App {
         }
         self.loading.set(false);
         match read {
+            Ok(d)
+                if self.data().is_some_and(|current| {
+                    current.state_key() != d.state_key()
+                        || !same_path(current.repo(), d.repo())
+                        || !same_path(&current.disk_path("."), &d.disk_path("."))
+                }) =>
+            {
+                self.message(&tr!("map-watch-outside-change-switched-map"), true)
+            }
             Ok(d) => self.apply(Rc::new(d), external),
             Err(e) if self.data().is_none() => {
                 *self.problem.borrow_mut() = Some(e);
@@ -417,6 +461,28 @@ impl App {
     }
 
     fn apply(self: &Rc<Self>, d: Rc<MapData>, external: bool) {
+        if self.first.get() {
+            let mut state = MapState::load(&d.state_key());
+            self.saved_state.replace(state.clone());
+            let launch = self.launch.borrow().clone();
+            state.details |= launch.agent;
+            let first_view = if launch.select.is_some() || launch.trace.is_some() {
+                "graph".into()
+            } else {
+                state.view.clone()
+            };
+            *self.state.borrow_mut() = state;
+            if launch.view.is_none() {
+                self.go_to(&first_view);
+            } else {
+                // The startup page was selected before the map loaded.
+                // Keep the resolved page, including any extension fallback.
+                self.state.borrow_mut().view = self.view.get().into();
+            }
+            if launch.agent {
+                self.chrome().set_tab("chat");
+            }
+        }
         let first = self.first.replace(false);
         let (select, trace) = {
             let mut l = self.launch.borrow_mut();
@@ -519,6 +585,12 @@ impl App {
     // ------------------------------------------------------------ the background service
 
     pub async fn connect(self: &Rc<Self>) {
+        // A map can be picked while startup is restoring the last project.
+        // Both callers need the same host and its completed initial open.
+        let Some(_starting) = self.connecting.try_lock() else {
+            drop(self.connecting.lock().await);
+            return;
+        };
         match self.host.start().await {
             Err(e) => *self.lost.borrow_mut() = Some(e),
             Ok(()) => {
@@ -529,23 +601,32 @@ impl App {
                 }
                 if let Some(map) = self.map() {
                     self.open_in_host(&map).await;
+                    self.pages().chat.save_now(true).await;
+                    self.pages().todo.save_edits().await;
                 }
             }
         }
         self.refresh();
     }
+    async fn select_project(self: &Rc<Self>, path: &str, repo: Option<&str>) -> bool {
+        let previous = self.host_revision.borrow_mut().take();
+        let asked = self
+            .ask("openProject", json!({ "map": path, "repo": repo }))
+            .await;
+        if !asked {
+            self.host_revision.replace(previous);
+        }
+        asked
+    }
     pub async fn open_in_host(self: &Rc<Self>, path: &str) {
         if !self.host.connected() {
             return;
         }
-        self.host_revision.borrow_mut().take();
-        let asked = self
-            .ask(
-                "openProject",
-                json!({ "map": path, "repo": self.chosen_repo() }),
-            )
-            .await;
-        if asked && self.map().as_deref() == Some(path) {
+        if self
+            .select_project(path, self.chosen_repo().as_deref())
+            .await
+            && self.map().as_deref() == Some(path)
+        {
             *self.host_revision.borrow_mut() = self.project().map(|p| p.revision);
         }
         self.read_recent().await;
@@ -599,29 +680,23 @@ impl App {
         match scope {
             "project" => {
                 let project = self.project();
-                if let Some(d) = self.data() {
-                    if d.set_display_roles(project.as_ref()) {
-                        self.pages().graph.relayout();
-                    }
+                if let Some(d) = self.data()
+                    && d.set_display_roles(project.as_ref())
+                {
+                    self.pages().graph.relayout();
                 }
                 let mut known = self.host_revision.borrow_mut();
-                if let (Some(was), Some(p)) = (known.as_mut(), &project) {
-                    if *was != p.revision {
-                        self.timers().reload.restart();
-                        *was = p.revision.clone();
-                    }
+                if let (Some(was), Some(p)) = (known.as_mut(), &project)
+                    && *was != p.revision
+                {
+                    self.timers().reload.restart();
+                    *was = p.revision.clone();
                 }
                 drop(known);
-                let now = project
-                    .as_ref()
-                    .map(|p| format!("{}\n{}\n{}", p.map, p.repo, p.revision));
+                let now = project.as_ref().map(|p| (p.identity(), p.revision.clone()));
                 let before = self.shared.replace(now.clone());
                 if now != before {
-                    let map = |s: &Option<String>| {
-                        s.as_ref()
-                            .and_then(|s| s.split('\n').next().map(str::to_owned))
-                    };
-                    if map(&now) != map(&before) {
+                    if now.as_ref().map(|p| &p.0) != before.as_ref().map(|p| &p.0) {
                         self.decisions_seen.borrow_mut().take();
                     }
                     self.last_activity.borrow_mut().take();
@@ -633,7 +708,7 @@ impl App {
                 self.pages()
                     .graph
                     .drill
-                    .for_map(project.as_ref().map(|p| p.map.as_str()));
+                    .for_map(project.as_ref().map(ProjectState::identity).as_deref());
             }
             "tasks" => name_tasks(self.host.get("tasks").as_ref()),
             "extensions" => {
@@ -955,24 +1030,20 @@ impl App {
         self.pages().changes.show(step);
     }
     pub fn open_task(self: &Rc<Self>, id: &str) {
-        self.go_to("tasks");
-        if self
-            .host
-            .get::<TaskState>("task")
-            .is_none_or(|t| t.id != id)
-        {
-            self.send("openTask", json!({ "id": id }));
+        if self.view.get() != "tasks" {
+            self.go_to("tasks");
         }
+        self.pages().tasks.open(id);
     }
     pub fn open_chat(self: &Rc<Self>, mode: Option<&str>) {
         self.chrome().open_pane("chat");
         let (own, mode) = (self.clone(), mode.map(str::to_owned));
         go(async move {
             let now = own.host.get::<ChatState>("chat").map(|c| c.mode);
-            if let Some(m) = mode.filter(|m| now.as_ref() != Some(m)) {
-                if !own.ask("setChat", json!({ "mode": m })).await {
-                    return;
-                }
+            if let Some(m) = mode.filter(|m| now.as_ref() != Some(m))
+                && !own.ask("setChat", json!({ "mode": m })).await
+            {
+                return;
             }
             own.pages().chat.focus_input();
         });
@@ -985,42 +1056,81 @@ impl App {
     }
     /// Starts a question (or a requirement) about what is selected.
     pub async fn ask_about(self: &Rc<Self>, mode: &str) {
-        if self.asking.get() || self.data().is_none() || !self.has_sel() {
-            return;
-        }
-        let Some(now) = self.host.get::<ChatState>("chat") else {
-            return;
-        };
-        if now.live.is_some() {
-            self.message(&tr!("hostui-reply-being-written-ask"), false);
-            self.open_chat(None);
-            return;
-        }
-        self.asking.set(true);
-        let done = self.ask_with(mode, self.sel()).await;
-        self.asking.set(false);
-        if done.is_some() {
-            self.open_chat(Some(mode));
+        if let Some(d) = self.data().filter(|_| self.has_sel()) {
+            self.focus_chat(&d, mode, self.sel(), None, None).await;
         }
     }
-    async fn ask_with(self: &Rc<Self>, mode: &str, ids: Vec<String>) -> Option<()> {
-        self.call("chatPage", json!({ "page": 0 })).await?;
-        self.call("setChat", json!({ "mode": mode })).await?;
-        let mut chat: ChatState = self.host.get("chat")?;
-        // A requirement already being talked about stays its own conversation.
-        if mode == "Business" && chat.turns.iter().any(|t| t.mode == "Business" && t.current) {
-            self.call("newChat", Value::Null).await?;
-            self.call("setChat", json!({ "mode": mode })).await?;
-            chat = self.host.get("chat")?;
+
+    pub async fn focus_chat(
+        self: &Rc<Self>,
+        d: &Rc<MapData>,
+        mode: &str,
+        steps: Vec<String>,
+        text: Option<String>,
+        file: Option<String>,
+    ) -> bool {
+        let here = || self.data().is_some_and(|data| Rc::ptr_eq(&data, d));
+        if self.asking.get() || !here() {
+            return false;
         }
-        for step in chat.steps.iter().filter(|s| !ids.contains(s)) {
-            self.call("chatContext", json!({ "removeStep": step }))
-                .await?;
+        let Some(c) = self.host.get::<ChatState>("chat") else {
+            return false;
+        };
+        let Some(key) = c.project_key.filter(|_| {
+            self.project().is_some_and(|p| {
+                p.revision == d.doc.revision
+                    && same_path(&p.repo, d.repo())
+                    && same_path(&p.map, &d.path)
+            })
+        }) else {
+            self.message(&tr!("guide-stale"), true);
+            return false;
+        };
+        if c.live.is_some()
+            || text.is_some()
+                && (self.pages().chat.has_draft()
+                    || !c.draft.is_empty()
+                    || !c.files.is_empty()
+                    || c.feedback_to.is_some())
+        {
+            let message = if c.live.is_some() {
+                tr!("hostui-reply-being-written-ask")
+            } else {
+                tr!("guide-keep-draft")
+            };
+            self.message(&message, false);
+            self.open_chat(None);
+            return false;
         }
-        for id in ids.iter().filter(|i| !chat.steps.contains(i)) {
-            self.call("chatContext", json!({ "addStep": id })).await?;
+        self.asking.set(true);
+        let done = (text.is_some() || self.pages().chat.save_now(true).await)
+            && here()
+            && self
+                .ask(
+                    "askAbout",
+                    json!({
+                        "projectKey":key, "revision":d.doc.revision, "mode":mode,
+                        "steps":steps, "text":text, "file":file
+                    }),
+                )
+                .await;
+        self.asking.set(false);
+        if !done
+            || !here()
+            || self
+                .host
+                .get::<ChatState>("chat")
+                .and_then(|c| c.project_key)
+                .as_ref()
+                != Some(&key)
+        {
+            return false;
         }
-        Some(())
+        if text.is_some() && !steps.is_empty() {
+            self.select(steps, None);
+        }
+        self.open_chat(None);
+        true
     }
 
     // ------------------------------------------------------------ orders and the to-do list
@@ -1077,8 +1187,28 @@ impl App {
         }
     }
     pub async fn add_baskets(self: &Rc<Self>, items: &[Basket]) -> bool {
+        let Some(d) = self.data().filter(|d| {
+            self.project()
+                .is_some_and(|p| same_path(&p.map, &d.path) && same_path(&p.repo, d.repo()))
+        }) else {
+            self.message(&tr!("guide-stale"), true);
+            return false;
+        };
+        let Some(key) = self
+            .host
+            .get::<ChatState>("chat")
+            .and_then(|c| c.project_key)
+        else {
+            return false;
+        };
         let items: Vec<Value> = items.iter().map(Basket::json).collect();
-        if !self.ask("addBaskets", json!({ "items": items })).await {
+        if !self
+            .ask(
+                "addBaskets",
+                json!({ "items": items, "projectKey":key, "revision":d.doc.revision }),
+            )
+            .await
+        {
             return false;
         }
         let n = self
@@ -1102,11 +1232,19 @@ impl App {
                 ..Default::default()
             }
         };
-        let note = basket.note.clone();
-        if !self.add_baskets(&[basket]).await {
+        let origin = self.opened.borrow().clone();
+        if !self.add_baskets(std::slice::from_ref(&basket)).await {
             return false;
         }
-        if self.state.borrow().note == note {
+        let unchanged = {
+            let s = self.state.borrow();
+            *self.opened.borrow() == origin
+                && self.sel() == basket.ids
+                && s.action == basket.action
+                && s.goals == basket.goals
+                && s.note == basket.note
+        };
+        if unchanged {
             self.state.borrow_mut().note.clear();
             self.pages().details.sync_composer();
             self.save();
@@ -1376,10 +1514,30 @@ impl App {
     pub fn save_later(&self) {
         self.timers().save.restart();
     }
-    pub fn save(&self) {
-        if let Some(map) = self.map().filter(|_| !self.first.get()) {
-            self.state.borrow().save(&map);
+    fn save_problem(&self) -> Option<String> {
+        let map = self.data().filter(|_| !self.first.get())?.state_key();
+        match self
+            .state
+            .borrow()
+            .save(&map, &mut self.saved_state.borrow_mut())
+        {
+            Ok(()) => None,
+            Err(StateError::Conflict) => Some(tr!("window-state-conflict")),
+            Err(StateError::Unavailable) => Some(tr!("window-state-unavailable")),
         }
+    }
+    pub fn save(&self) {
+        if let Some(problem) = self.save_problem() {
+            self.message(&problem, true);
+        }
+    }
+    async fn discard_state(&self, problem: &str) -> bool {
+        self.confirm(
+            &tr!("window-state-unsaved"),
+            problem,
+            &tr!("window-state-discard"),
+        )
+        .await
     }
     pub fn save_window(&self) {
         let mut c = self.choices.borrow_mut();
@@ -1391,8 +1549,50 @@ impl App {
     }
     /// Asks first when closing would stop work.
     fn may_close(self: &Rc<Self>) -> bool {
-        if self.close_confirmed.get() || !self.host.connected() {
+        if self.close_confirmed.get() {
             return true;
+        }
+        if !self.checking_close.replace(true) {
+            let own = self.clone();
+            go(async move {
+                if own.can_leave().await {
+                    own.close_confirmed.set(true);
+                    own.window.close();
+                }
+                own.checking_close.set(false);
+            });
+        }
+        false
+    }
+
+    async fn can_leave(self: &Rc<Self>) -> bool {
+        if let Some(problem) = self.save_problem()
+            && !self.discard_state(&problem).await
+        {
+            return false;
+        }
+        if !self.host.connected() {
+            return (!self.pages().chat.pending_draft() && !self.pages().todo.pending_edits())
+                || self
+                    .discard_state(&tr!("host-background-service-isn-t-2"))
+                    .await;
+        }
+        if self.map().is_some() {
+            let save = async {
+                if !self.pages().todo.save_edits().await || !self.pages().chat.save_now(false).await
+                {
+                    return Err(tr!("window-state-unavailable"));
+                }
+                self.host.call("savePreferences", Value::Null).await
+            };
+            let result = glib::future_with_timeout(Duration::from_secs(5), save)
+                .await
+                .unwrap_or_else(|_| Err(tr!("window-state-unavailable")));
+            if let Err(problem) = result
+                && !self.discard_state(&problem).await
+            {
+                return false;
+            }
         }
         let running = self
             .host
@@ -1401,7 +1601,7 @@ impl App {
         let replying = self
             .host
             .get::<ChatState>("chat")
-            .is_some_and(|c| c.live.is_some());
+            .is_some_and(|c| c.busy || c.live.is_some());
         let drafting = self.entry.drafting_aside();
         if running == 0 && !replying && drafting.is_none() {
             return true;
@@ -1420,22 +1620,14 @@ impl App {
             what.push(tr!("hostui-draft-still-running", name = name));
             body.push(tr!("hostui-closing-stops-draft"));
         }
-        let own = self.clone();
-        go(async move {
-            let title = tr!("hostui-close-anyway", what = crate::tr::joined(what));
-            if own
-                .confirm(&title, &body.join("\n"), &tr!("hostui-stop-close"))
-                .await
-            {
-                own.close_confirmed.set(true);
-                own.window.close();
-            }
-        });
-        false
+        // The status may include a long project name. Keep it in the
+        // wrapping body so the large title fits in a narrow dialog.
+        let question = tr!("hostui-close-anyway", what = crate::tr::joined(what));
+        let action = tr!("hostui-stop-close");
+        let message = format!("{question}\n\n{}", body.join("\n"));
+        self.confirm(&action, &message, &action).await
     }
     fn closing(self: &Rc<Self>) -> glib::Propagation {
-        self.pages().chat.save_draft();
-        self.save();
         self.save_window();
         // The service stops its agents before it ends, and the program waits for that with its window already gone.
         let hold = self.gtk.hold();

@@ -313,6 +313,7 @@ changes-title = Изменения
 changes-reading = Чтение кода
 changes-reading-said = Когда код прочитан, незафиксированные изменения этого репозитория показываются здесь по шагам. Большой репозиторий читается несколько десятков секунд.
 changes-unseen = Изменения сейчас недоступны
+drill-changes-incomplete = Некоторые изменения могут не отображаться. Coevon автоматически повторит попытку.
 changes-none = Изменений пока нет
 changes-none-said = Когда вы или любой агент (Claude Code, Codex, Cursor…) меняете код в этом репозитории без фиксации, это появляется здесь за секунды, а шаг на карте помечается как изменённый.
 changes-sub = { $files ->
@@ -3040,6 +3041,10 @@ pmaps-can-t-save-map = Не удаётся сохранить черновик �
 
 ## Repo group (service)
 rgroup-repository-set-map-only = Для этого репозитория задано «только карта»: его код не читается, поэтому здесь его не увидеть. Снимите «Только карта» в группе репозиториев.
+rgroup-system-stale = Во время создания карты системы изменилась группа или одна из карт. Создайте карту заново.
+rgroup-empty-member = У каждого репозитория в группе должно быть имя.
+rgroup-changed = Группа репозиториев изменена в другом месте. Откройте окно заново и повторите попытку.
+rgroup-already-here = Репозиторий уже здесь или занят.
 rgroup-repo-group-couldn-t = Группу репозиториев не удалось сохранить: { $e }
 rgroup-repo-group-file-couldn = Файл группы репозиториев не удалось сохранить: { $e }
 rgroup-repo-group-file-can = Этот файл группы репозиториев не читается: { $e }
@@ -3128,6 +3133,13 @@ hsession-older-project-preferences-couldn = Старые настройки пр
 hsession-project-preferences-couldn-t = Настройки проекта не удалось прочитать: { $e }
 hsession-map-activity-waiting-for = Активность карты, ждущую приёмки, не удаётся прочитать: { $e }
 hsession-recent-projects-couldn-t = Недавние проекты не удалось сохранить: { $e }
+window-state-unsaved = На этой карте есть несохранённые изменения
+window-state-conflict = В другом окне изменено то же задание или команда теста. Сохранённая версия осталась без изменений. Нажмите «Отмена», чтобы сначала скопировать свои правки.
+window-state-unavailable = Не удалось сохранить настройки окна для этой карты. Проверьте доступ к файлу или нажмите «Отмена», чтобы скопировать правки.
+window-state-discard = Отменить несохранённые изменения
+hsession-orders-changed = Выбранные задачи изменились. Проверьте обновлённый список, прежде чем продолжить.
+hsession-uncertain-target = Исходное расположение кода для { $id } изменилось. Сохраните заметки, удалите старую ссылку и выберите цель заново.
+hsession-preferences-conflict = Другое окно изменило те же данные. Скопируйте нужные правки. Чтобы отменить несохранённые изменения, снова откройте текущую карту.
 hsession-project-preferences-couldn-t-2 = Настройки проекта не удалось сохранить: { $e }
 hsession-task-can-t-be = Эта задача не найдена; обновите список задач.
 hsession-project-s-tasks-couldn = Задачи проекта не удалось прочитать; обновите и попробуйте снова
@@ -3173,6 +3185,7 @@ next-can-be-reviewed-once = Принять можно, когда все фаз�
 
 ## Service: map_updates
 map-updates-map-update-agent-handed = В обновлении карты, сданном агентом, есть то, что приложение не может прочитать. Попросите агента запустить проверку и исправлять ошибки, пока она не пройдёт, а затем сдать обновление.
+map-updates-changed = Карта или предложенное обновление изменились. Проверьте их ещё раз.
 map-updates-no-map-update-waiting = Обновлений карты, ждущих приёмки, нет
 map-updates-after-accepting-map-check = После принятия проверка карты не проходит: { $first }
 map-updates-map-update-agent-handed-2 = Обновление карты, сданное агентом, не является полным JSON; ошибка около строки { $line }. Попросите агента исправить её и затем сдать.
@@ -3532,7 +3545,7 @@ integration-external-map-s-review = Приёмка внешней карты у�
 integration-task-branch-has-moved = Ветка задачи ушла от зафиксированной базовой точки
 integration-worktree-changed-before-committing = Worktree изменился до коммита
 integration-files-changed-after-staging = Файлы изменились после индексирования; проверьте снова
-integration-commit-hook-changed-content = Хук коммита изменил содержимое; его нужно проверить снова
+integration-commit-hook-changed-content = Содержимое или история коммита отличается от проверенной версии. Перед слиянием нужна повторная проверка.
 integration-committed-but-task-worktree = Коммит создан, но в worktree задачи ещё есть изменения
 integration-git-checkout-filter-would = Фильтр извлечения Git изменил бы проверенное содержимое { $file }; проверьте его снова в виде целевой рабочей копии
 integration-target-workspace-s-file = Содержимое файлов целевой рабочей области нужно проверить снова. { $path }
@@ -3988,8 +4001,9 @@ evidence-decision-record-can-t = Запись о решении не найде�
 
 ## Library: worktree
 worktree-dispatch-needs-clean-git = Для распределения нужна чистая рабочая область Git; сначала зафиксируйте изменения или уберите их в stash.
-worktree-git-merge-or-rebase = Ещё идёт слияние или rebase в Git
+worktree-git-operation-in-progress = Операция Git ещё не завершена ({ $state }). Проверьте состояние с помощью git status.
 worktree-needs-root-folder-git = Нужна корневая папка рабочей области Git
+worktree-external-name-collision = Имя изменённого файла @external-map в репозитории совпадает с меткой внешней карты. Оставьте этот файл без изменений в этой задаче.
 worktree-map-isn-t-committed = Карта не зафиксирована в Git
 worktree-task-folder-must-be = Папка задачи должна быть вне рабочей области
 worktree-map-path-has-no = У пути карты нет имени файла
@@ -5086,6 +5100,7 @@ viewer-report-scope-out = { $count ->
 }
 viewer-report-scope-none = Ограничение не задано, поэтому судить нельзя. Добавьте --allow с файлом или папкой.
 viewer-report-scope-stale = Сохранённое ограничение больше не соответствует карте, поэтому судить нельзя. Выберите разрешённые функции заново.
+viewer-report-split-index = Версии этих файлов в индексе и рабочей папке различаются. Тесты проверяют рабочую копию. Перед коммитом проверьте изменения в индексе.
 viewer-report-test = Тест пройден?
 viewer-report-test-none = Тест не запускался, поэтому ничто не доказывает, что всё работает. Добавьте --test "команда теста".
 viewer-report-test-ok = Пройден: { $command } ({ $seconds } с)
@@ -5123,6 +5138,7 @@ finish-files = { $count ->
 }
 finish-test = Ваш тест: { $result }
 finish-no-test = Тест не запускался.
+finish-during-test = Эти файлы изменились во время теста. Оставшиеся изменения будут проверены при следующей остановке.
 finish-page = Полный отчёт: { $path }
 finish-failed = Coevon не смог составить отчёт: { $problem }
 finish-too-long = для этого проекта это заняло слишком много времени. Запустите coevon report сами.

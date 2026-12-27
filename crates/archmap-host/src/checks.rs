@@ -82,6 +82,7 @@ impl Checks {
         self.last = None;
         self.pending = None;
         let key = p.key.clone();
+        let revision = p.revision.clone();
         let path = p.path.clone();
         let repo = p.repo.clone();
         let prefs = prefs.clone();
@@ -92,14 +93,18 @@ impl Checks {
             trial: trial.is_some(),
         });
         std::thread::spawn(move || {
-            let result =
-                crate::project::Project::open_bound(&path, Some(&repo)).and_then(|p| match trial {
+            let result = crate::project::Project::open_bound(&path, Some(&repo)).and_then(|p| {
+                if p.revision != revision {
+                    return Err(say("dispatch-prepare-map-has-changed-open", &[]));
+                }
+                match trial {
                     Some(request) => request.prepare(&p, &prefs, &crate::dispatch::task_root()?),
                     None => match proposal {
                         Some(index) => Review::prepare_proposal(&p, &prefs, index),
                         None => Review::prepare(&p, &prefs),
                     },
-                });
+                }
+            });
             let _ = tx.send(result);
             wake.now();
         });
@@ -274,6 +279,20 @@ pub fn poll(s: &mut Session) {
                 s.checks.prepare = None;
                 match result {
                     Ok(r) => {
+                        if s.project.as_ref().is_none_or(|p| p.revision != r.revision) {
+                            s.error = say("dispatch-prepare-map-has-changed-open", &[]);
+                            return;
+                        }
+                        if r.uses_orders()
+                            && let Err(e) = s.confirm_orders(None)
+                        {
+                            s.error = e;
+                            return;
+                        }
+                        if !r.matches_orders(&s.prefs) {
+                            s.error = say("hsession-orders-changed", &[]);
+                            return;
+                        }
                         s.review = Some(r);
                         s.notice.clear();
                     }

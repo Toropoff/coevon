@@ -19,7 +19,37 @@ pub fn hash(path: &Path) -> R<String> {
 pub struct Manifest {
     pub format: u32,
     pub release: String,
+    #[serde(deserialize_with = "read_files")]
     pub files: BTreeMap<String, String>,
+}
+
+// The default map deserializer replaces an earlier entry with the same
+// decoded name before load() has a chance to validate either one.
+fn read_files<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Files;
+    impl<'de> serde::de::Visitor<'de> for Files {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a release file list with unique paths")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut files = BTreeMap::new();
+            while let Some((path, digest)) = map.next_entry::<String, String>()? {
+                if files.insert(path, digest).is_some() {
+                    return Err(serde::de::Error::custom("Duplicate release path"));
+                }
+            }
+            Ok(files)
+        }
+    }
+    input.deserialize_map(Files)
 }
 
 pub fn valid_digest(s: &str) -> bool {
@@ -31,7 +61,12 @@ pub fn valid_digest(s: &str) -> bool {
 pub fn relative(name: &str) -> bool {
     !name.is_empty()
         && name.split('/').all(|s| {
-            let stem = s.split('.').next().unwrap_or_default().to_ascii_uppercase();
+            let stem = s
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
             !s.is_empty()
                 && s != "."
                 && s != ".."
@@ -45,12 +80,30 @@ pub fn relative(name: &str) -> bool {
                 && !stem
                     .strip_prefix("COM")
                     .or_else(|| stem.strip_prefix("LPT"))
-                    .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+                    .is_some_and(|n| {
+                        matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³")
+                    })
         })
 }
 
+#[test]
+fn package_paths_exclude_device_aliases_in_every_component() {
+    for name in [
+        "bin/NUL .txt",
+        "com¹.exe",
+        "x/LPT²/file",
+        "cOm³.cfg",
+        "aux .a.b",
+    ] {
+        assert!(!relative(name), "{name}");
+    }
+    for name in ["bin/COM10.txt", "com¹-extra.exe", "x/my lpt².doc"] {
+        assert!(relative(name), "{name}");
+    }
+}
+
 pub fn load(folder: &Path) -> R<(String, Manifest)> {
-    let file = folder.join("manifest.json");
+    let file = checked_file(folder, "manifest.json")?;
     let mut bytes = vec![];
     fs::File::open(file)?
         .take(8 * 1024 * 1024 + 1)
@@ -60,33 +113,62 @@ pub fn load(folder: &Path) -> R<(String, Manifest)> {
     }
     let m: Manifest = serde_json::from_slice(&bytes)?;
     if m.format != 1
-        || m.release.is_empty()
+        || m.release.trim().is_empty()
         || m.release.len() > 120
         || m.release.chars().any(char::is_control)
         || m.files.is_empty()
     {
         return Err("Unsupported release manifest".into());
     }
-    let mut names = BTreeSet::new();
+    // The manifest is copied separately. Validate the entire destination
+    // layout before staging any files, independent of the host filesystem.
+    let mut names = BTreeSet::from(["manifest.json".to_owned()]);
     for (name, digest) in &m.files {
         if !relative(name) || !valid_digest(digest) || !names.insert(name.to_lowercase()) {
             return Err(format!("Invalid release entry {name:?}").into());
         }
     }
-    let programs: &[&str] = if m
+    for name in &names {
+        if name
+            .match_indices('/')
+            .any(|(i, _)| names.contains(&name[..i]))
+        {
+            return Err(format!("Conflicting release path {name:?}").into());
+        }
+    }
+    const MODERN: &[&str] = &[
+        "coevon.exe",
+        "coevon-desktop.exe",
+        "coevon-desktop.dll",
+        "coevon-host.exe",
+    ];
+    const LEGACY: &[&str] = &["archmap.exe", "archmap-desktop.exe"];
+    let programs = if m
         .files
         .keys()
         .any(|key| key.starts_with("coevon-") || key == "coevon.exe")
     {
-        &[
-            "coevon.exe",
-            "coevon-desktop.exe",
-            "coevon-desktop.dll",
-            "coevon-host.exe",
-        ]
+        MODERN
     } else {
-        &["archmap.exe", "archmap-desktop.exe"]
+        LEGACY
     };
+    // An empty program can match its declared checksum but cannot launch.
+    // Non-program assets, including intentionally empty files, are allowed.
+    let empty = format!("{:x}", Sha256::digest([]));
+    // Format-1 launchers may still start the compatibility copies bundled
+    // with current releases. Validate every program the payload declares.
+    for (name, digest) in &m.files {
+        if digest == &empty
+            && MODERN
+                .iter()
+                .chain(LEGACY)
+                .copied()
+                .chain(["archmap-host.exe", "archmap-desktop.dll", super::CBM])
+                .any(|program| name.eq_ignore_ascii_case(program))
+        {
+            return Err(format!("Empty release program {name}").into());
+        }
+    }
     for required in programs
         .iter()
         .copied()

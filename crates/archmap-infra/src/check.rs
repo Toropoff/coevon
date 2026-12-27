@@ -56,14 +56,20 @@ fn valid_file(file: &str) -> bool {
 pub(crate) struct LegacySource {
     text: String,
     definitions: Option<HashSet<String>>,
+    functions: HashMap<String, Vec<String>>,
     words: HashMap<String, bool>,
 }
 
 impl LegacySource {
-    fn read(path: &Path) -> Result<Self, String> {
+    fn read(path: &Path, assembly: bool) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let source = source_code::normalize_standalone_cr(Cow::Borrowed(&text));
+        let functions = if assembly {
+            crate::change_diff::function_names(&path.to_string_lossy(), source.as_bytes())?
+        } else {
+            HashMap::new()
+        };
         let definitions = source_code::language(path).map(|lang| {
-            let source = source_code::normalize_standalone_cr(Cow::Borrowed(&text));
             source_code::definitions(&source, lang)
                 .into_iter()
                 .map(|definition| definition.name)
@@ -72,6 +78,7 @@ impl LegacySource {
         Ok(Self {
             text,
             definitions,
+            functions,
             words: HashMap::new(),
         })
     }
@@ -86,6 +93,45 @@ impl LegacySource {
     }
 }
 
+/// Validate assembly steps against files already present in the new project.
+/// Share the structural check's source cache for this single pass, without
+/// starting an indexer or treating a missing list as a completed step.
+pub fn assembly_anchors(project: &Path, root: &str) -> impl FnMut(&[Value]) -> bool + use<> {
+    let base = project.canonicalize().ok().and_then(|project| {
+        project
+            .join(root)
+            .canonicalize()
+            .ok()
+            .filter(|p| p.starts_with(&project) && p.is_dir())
+    });
+    let mut sources = HashMap::new();
+    move |anchors| {
+        let Some(base) = &base else { return false };
+        if anchors.is_empty() {
+            return false;
+        }
+        let Some(refs) = anchors
+            .iter()
+            .map(|a| a.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let mut missing = Vec::new();
+        check_refs(
+            "",
+            &refs,
+            base,
+            &mut sources,
+            &mut missing,
+            true,
+            &mut HashMap::new(),
+        )
+        .is_ok()
+            && missing.is_empty()
+    }
+}
+
 pub(crate) fn legacy_refs(
     id: &str,
     refs: &[String],
@@ -93,20 +139,85 @@ pub(crate) fn legacy_refs(
     read: &mut HashMap<PathBuf, LegacySource>,
     issues: &mut Vec<String>,
 ) -> Result<(), String> {
+    check_refs(id, refs, root, read, issues, false, &mut HashMap::new())
+}
+
+// A single structural check can name the same file in hundreds of steps.
+// Keep the exact spelling and the resolved target. Assembly checks and
+// separate passes must never inherit this short-lived validation.
+// It takes two path checks (first use and final confirmation). Only
+// prepare a slot when that saves work. None means not yet validated.
+fn frequent_files<'a>(refs: impl Iterator<Item = &'a String>) -> HashMap<&'a str, Option<PathBuf>> {
+    let mut counts = HashMap::new();
     for anchor in refs {
-        let (file, name) = anchor.split_once(':').unwrap_or((anchor, ""));
-        let file = file.trim();
-        let candidate = root.join(file);
-        if !valid_file(file) || candidate.canonicalize().is_ok_and(|p| !p.starts_with(root)) {
-            issues.push(say(
-                "check-outside-source-root",
-                &[("id", &id), ("file", &file)],
+        let (file, _) = archmap_core::anchor_text::split_anchor(anchor);
+        *counts.entry(file).or_insert(0usize) += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count > 2)
+        .map(|(file, _)| (file, None))
+        .collect()
+}
+
+fn confirm_files(
+    root: &Path,
+    paths: &HashMap<&str, Option<PathBuf>>,
+    sources: &HashMap<PathBuf, LegacySource>,
+) -> Result<(), String> {
+    for (file, slot) in paths {
+        let Some(target) = slot else { continue };
+        let path = root.join(file);
+        if path.canonicalize().as_ref().ok() != Some(target)
+            || !path.is_file()
+            || sources.get(&path).is_some_and(|source| {
+                fs::read(target).as_deref().ok() != Some(source.text.as_bytes())
+            })
+        {
+            return Err(format!(
+                "SOURCE_CHANGED: {file} changed during the map check"
             ));
-            continue;
         }
-        if !candidate.is_file() {
-            issues.push(say("check-file-not-found", &[("id", &id), ("file", &file)]));
-            continue;
+    }
+    Ok(())
+}
+
+fn check_refs<'a>(
+    id: &str,
+    refs: &'a [String],
+    root: &Path,
+    read: &mut HashMap<PathBuf, LegacySource>,
+    issues: &mut Vec<String>,
+    assembly: bool,
+    paths: &mut HashMap<&'a str, Option<PathBuf>>,
+) -> Result<(), String> {
+    for anchor in refs {
+        let (file, name) = archmap_core::anchor_text::split_anchor(anchor);
+        let candidate = root.join(file);
+        let slot = paths.get_mut(file);
+        // A file-only reference cannot authorize a later source read.
+        let known = slot.as_deref().is_some_and(Option::is_some)
+            && (name.is_empty() || read.contains_key(&candidate));
+        if !known {
+            let outside = || say("check-outside-source-root", &[("id", &id), ("file", &file)]);
+            if !valid_file(file) {
+                issues.push(outside());
+                continue;
+            }
+            let target = match candidate.canonicalize() {
+                Ok(target) if !target.starts_with(root) => {
+                    issues.push(outside());
+                    continue;
+                }
+                Ok(target) if candidate.is_file() => target,
+                _ => {
+                    issues.push(say("check-file-not-found", &[("id", &id), ("file", &file)]));
+                    continue;
+                }
+            };
+            if let Some(slot) = slot {
+                slot.get_or_insert(target);
+            }
         }
         let parts: Vec<_> = name
             .trim()
@@ -118,10 +229,28 @@ pub(crate) fn legacy_refs(
             let source = match read.entry(candidate) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let source = LegacySource::read(entry.key())?;
+                    let source = LegacySource::read(entry.key(), assembly)?;
                     entry.insert(source)
                 }
             };
+            if let Some(functions) = source.functions.get(*last) {
+                let requested = parts.join(".");
+                if !functions.iter().any(|name| {
+                    name.strip_suffix(&requested)
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+                }) {
+                    issues.push(say(
+                        "check-can-t-be-found",
+                        &[
+                            ("id", &id),
+                            ("file", &file),
+                            ("join", &requested),
+                            ("anchor", &anchor),
+                        ],
+                    ));
+                }
+                continue;
+            }
             let exists = match &source.definitions {
                 Some(names) => names.contains(*last),
                 None => source.has_word(last),
@@ -440,6 +569,13 @@ fn run_with_rows(
         }
     }
     let mut sources = HashMap::new();
+    let mut paths = frequent_files(
+        map.nodes()
+            .map(|n| (&n.code, &n.extra))
+            .chain(map.modules.iter().map(|m| (&m.code, &m.extra)))
+            .filter(|(_, extra)| !extra.contains_key("anchors"))
+            .flat_map(|(code, _)| code),
+    );
     for (step, id, code, extra) in map
         .nodes()
         .map(|n| (Some(n.id.as_str()), n.id.to_string(), &n.code, &n.extra))
@@ -456,12 +592,21 @@ fn run_with_rows(
             continue;
         }
         let mut missing = Vec::new();
-        legacy_refs(&id, code, &root, &mut sources, &mut missing)?;
+        check_refs(
+            &id,
+            code,
+            &root,
+            &mut sources,
+            &mut missing,
+            false,
+            &mut paths,
+        )?;
         issues.0.extend(missing.into_iter().map(|text| Problem {
             step: step.map(str::to_owned),
             text,
         }));
     }
+    confirm_files(&root, &paths, &sources)?;
     let collected;
     let rows = match rows {
         Some(rows) => rows,
@@ -566,6 +711,194 @@ fn report(issues: Vec<Problem>) -> (bool, String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn shared_sources_still_check_each_symbol_and_each_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.py");
+        fs::write(&path, "def keep(): pass").unwrap();
+        let doc: MapDocument = serde_json::from_value(json!({
+            "schema":2, "project":"orders", "stages":[{"id":"A","name":"one","main":true,"nodes":[
+                {"id":"A1","title":"first","what":"one","code":["orders.py","orders.py:keep"]},
+                {"id":"A2","title":"second","what":"two","code":["orders.py:gone"]},
+                {"id":"A3","title":"third","what":"three","code":["orders.py:gone"]}
+            ]}]
+        }))
+        .unwrap();
+        let broken = || {
+            problems(&doc, dir.path(), dir.path())
+                .unwrap()
+                .into_iter()
+                .filter_map(|p| p.step)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(broken(), ["A2", "A3"]);
+        fs::write(&path, "def keep(): pass\ndef gone(): pass\n").unwrap();
+        assert!(broken().is_empty());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(broken(), ["A1", "A1", "A2", "A3"]);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn file_only_check_cannot_authorize_reading_a_redirected_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let source = project.join("src");
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let root = project.canonicalize().unwrap();
+        fs::write(source.join("orders.py"), "def keep(): pass").unwrap();
+        fs::write(outside.join("orders.py"), "def outside(): pass").unwrap();
+        let refs = [
+            "src/orders.py".to_string(),
+            "src/orders.py:outside".to_string(),
+        ];
+        let (mut read, mut issues) = (HashMap::new(), Vec::new());
+        let mut paths = frequent_files(refs.iter().chain(refs.iter()));
+        check_refs(
+            "A1",
+            &refs[..1],
+            &root,
+            &mut read,
+            &mut issues,
+            false,
+            &mut paths,
+        )
+        .unwrap();
+        assert!(issues.is_empty() && read.is_empty());
+        fs::rename(&source, project.join("previous")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        #[cfg(windows)]
+        {
+            // A junction exercises a real redirection without requiring
+            // developer mode or permission to create file symlinks.
+            use std::os::windows::process::CommandExt;
+            let shell = known_folders::get_known_folder_path(known_folders::KnownFolder::System)
+                .unwrap()
+                .join("WindowsPowerShell/v1.0/powershell.exe");
+            let status = std::process::Command::new(shell)
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .env("COEVON_TEST_LINK", &source).env("COEVON_TEST_DIR", &outside)
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "$null = New-Item -ItemType Junction -Path $env:COEVON_TEST_LINK -Target $env:COEVON_TEST_DIR -ErrorAction Stop"])
+                .status().unwrap();
+            assert!(status.success());
+        }
+        assert_eq!(
+            source.canonicalize().unwrap(),
+            outside.canonicalize().unwrap()
+        );
+        check_refs(
+            "A2",
+            &refs[1..],
+            &root,
+            &mut read,
+            &mut issues,
+            false,
+            &mut paths,
+        )
+        .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert!(read.is_empty());
+        assert!(confirm_files(&root, &paths, &read).is_err());
+    }
+
+    #[test]
+    fn two_visits_need_no_confirmation_pass() {
+        let refs = [
+            "once.py",
+            "twice.py:a",
+            "twice.py:b",
+            "often.py",
+            "often.py:a",
+            "often.py:b",
+        ]
+        .map(String::from);
+        let paths = frequent_files(refs.iter());
+        assert_eq!(paths, HashMap::from([("often.py", None)]));
+    }
+
+    #[test]
+    fn repeated_sources_are_verified_again_at_the_end_of_the_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("orders.py");
+        fs::write(&path, "def keep(): pass").unwrap();
+        let refs = ["orders.py".to_string(), "orders.py:keep".to_string()];
+        let (mut read, mut issues) = (HashMap::new(), Vec::new());
+        let mut paths = frequent_files(refs.iter().chain(refs.iter()));
+        for _ in 0..3 {
+            check_refs(
+                "A1",
+                &refs,
+                &root,
+                &mut read,
+                &mut issues,
+                false,
+                &mut paths,
+            )
+            .unwrap();
+        }
+        assert!(issues.is_empty());
+        assert_eq!(paths.len(), 1);
+        assert_eq!(read.len(), 1);
+        confirm_files(&root, &paths, &read).unwrap();
+        fs::write(&path, "def gone(): pass").unwrap();
+        assert!(confirm_files(&root, &paths, &read).is_err());
+        fs::remove_file(path).unwrap();
+        assert!(confirm_files(&root, &paths, &read).is_err());
+    }
+
+    #[test]
+    fn assembly_understands_generic_rust_impl_owners() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::write(
+            repo.path().join("lib.rs"),
+            "struct Other;\nstruct Store<T>(T);\nimpl<T> Store<T> {\n    fn pay(&self) {}\n}\n",
+        )
+        .unwrap();
+        let mut present = assembly_anchors(repo.path(), ".");
+        assert!(present(&[json!("lib.rs:Store::pay")]));
+        assert!(present(&[json!("lib.rs:Store<T>::pay")]));
+        assert!(!present(&[json!("lib.rs:Other::pay")]));
+    }
+
+    #[test]
+    fn assembly_checks_namespace_scopes_in_typescript_and_csharp() {
+        let repo = tempfile::tempdir().unwrap();
+        for (file, source) in [
+            ("one.ts", "namespace Other {}\nnamespace Billing {\n export class Store {\n  pay() {}\n }\n}\n"),
+            ("two.cs", "namespace Billing;\nclass Store {\n public void pay() {}\n}\n"),
+        ] {
+            fs::write(repo.path().join(file), source).unwrap();
+            let mut present = assembly_anchors(repo.path(), ".");
+            for name in ["Billing.Store.pay", "Store.pay", "pay"] {
+                assert!(present(&[json!(format!("{file}:{name}"))]), "{file} {name}");
+            }
+            assert!(!present(&[json!(format!("{file}:Other.Store.pay"))]));
+        }
+    }
+
+    #[test]
+    fn assembly_checks_qualified_names_across_siblings_and_deep_expressions() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let src = format!(
+            "class Outer:\n    class Inner:\n        def work(self): return {}1\nclass Other:\n    def work(self): pass\n",
+            "1+".repeat(4096)
+        );
+        fs::write(root.join("worker.py"), src).unwrap();
+        let mut present = assembly_anchors(root, ".");
+        for name in ["work", "Outer.Inner.work", "Inner.work", "Other.work"] {
+            assert!(present(&[json!(format!("worker.py:{name}"))]), "{name}");
+        }
+        for name in ["Outer.work", "Other.Inner.work", "ther.work"] {
+            assert!(!present(&[json!(format!("worker.py:{name}"))]), "{name}");
+        }
+    }
 
     #[test]
     fn legacy_python_definitions_support_standalone_cr() -> Result<(), String> {

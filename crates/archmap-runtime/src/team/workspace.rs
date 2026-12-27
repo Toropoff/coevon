@@ -304,6 +304,7 @@ impl Workspace {
             &self.main,
             &[
                 "diff",
+                "--ignore-submodules=none",
                 "--no-renames",
                 "--name-only",
                 "-z",
@@ -478,6 +479,7 @@ fn renames(repo: &Path, a: &str, b: &str) -> Result<Vec<(String, String)>, Strin
         repo,
         &[
             "diff",
+            "--ignore-submodules=none",
             "--name-status",
             "-z",
             "--find-renames",
@@ -559,6 +561,8 @@ fn diff_to(repo: &Path, a: &str, b: &str, path: &Path) -> Result<(), String> {
             .arg(repo)
             .args([
                 "diff",
+                "--ignore-submodules=none",
+                "--submodule=short",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",

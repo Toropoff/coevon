@@ -89,13 +89,15 @@ public sealed class DetailsPane : UserControl
             AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 92, MaxHeight = 220,
         };
         ScrollViewer.SetVerticalScrollBarVisibility(noteBox, ScrollBarVisibility.Auto);
-        noteBox.TextChanged += (_, _) =>
+        // TextChanged can arrive after a close, project switch or Add to todo.
+        // Capture the value synchronously and defer only the visual refresh.
+        noteBox.TextChanging += (_, _) =>
         {
             if (syncingComposer) return;
             host.State.Note = noteBox.Text;
             host.SaveStateLater();
-            UpdatePreview();
         };
+        noteBox.TextChanged += (_, _) => { if (!syncingComposer) UpdatePreview(); };
         copyButton = new Button();
         copyButton.Click += (_, _) => host.CopyBrief();
         addButton = new Button();
@@ -543,9 +545,12 @@ public sealed class DetailsPane : UserControl
         Button Nav(Step? s, string label, int col)
         {
             var b = new Button { HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = s != null, Padding = new Thickness(12, 8, 12, 8) };
-            var title = new TextBlock { Text = s != null ? $"{Tr.Data(s.Id)} {Tr.Data(s.Title)}" : Tr.T("neighbour-none"), TextTrimming = TextTrimming.CharacterEllipsis, TextReadingOrder = TextReadingOrder.UseFlowDirection };
+            var showTitle = s != null && !string.IsNullOrWhiteSpace(s.Title) && s.Title.Trim() != s.Id;
+            var text = s == null ? Tr.T("neighbour-none") : showTitle ? $"{Tr.Data(s.Id)} {Tr.Data(s.Title)}" : Tr.Data(s.Id);
+            var title = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis, TextReadingOrder = TextReadingOrder.UseFlowDirection };
             b.Content = Kit.Column(0, Caption(label), title);
-            var name = s != null ? $"{label} {s.Id} {s.Title}" : Tr.T(col == 0 ? "neighbour-no-previous" : "neighbour-no-next");
+            var name = s == null ? Tr.T(col == 0 ? "neighbour-no-previous" : "neighbour-no-next")
+                : showTitle ? $"{label} {s.Id} {s.Title}" : $"{label} {s.Id}";
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b, name);
             title.IsTextTrimmedChanged += (_, _) => ToolTipService.SetToolTip(b, title.IsTextTrimmed ? name : null);
             if (s != null) b.Click += (_, _) => { host.Select(new[] { s.Id }); host.Reveal(s.Id); };

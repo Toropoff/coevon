@@ -67,17 +67,41 @@ fn read(file: &PathBuf) -> Option<serde_json::Map<String, Value>> {
         _ => None,
     }
 }
-/// Written beside and moved into place, so a full disk never leaves half a file.
-fn write(file: &PathBuf, value: &Value) {
-    let beside = file.with_extension("new");
-    let done = file
-        .parent()
-        .map(std::fs::create_dir_all)
-        .is_some_and(|r| r.is_ok())
-        && std::fs::write(&beside, value.to_string()).is_ok()
-        && std::fs::rename(&beside, file).is_ok();
-    if !done {
-        let _ = std::fs::remove_file(&beside);
+/// A unique sibling keeps concurrent window saves from sharing a staging file.
+fn write(file: &std::path::Path, value: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let beside = file.with_extension(format!(
+        "{}.{}.new",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut output = std::fs::File::create_new(&beside)?;
+    let result = (|| {
+        output.write_all(value.to_string().as_bytes())?;
+        output.sync_all()?;
+        drop(output);
+        std::fs::rename(&beside, file)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(beside);
+    }
+    result
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateError {
+    Conflict,
+    Unavailable,
+}
+
+impl From<std::io::Error> for StateError {
+    fn from(_: std::io::Error) -> Self {
+        Self::Unavailable
     }
 }
 
@@ -89,10 +113,11 @@ fn file_for(map: &str) -> PathBuf {
 
 impl MapState {
     pub fn load(map: &str) -> Self {
+        read(&file_for(map)).map(Self::parse).unwrap_or_default()
+    }
+
+    fn parse(mut f: serde_json::Map<String, Value>) -> Self {
         let mut s = MapState::default();
-        let Some(mut f) = read(&file_for(map)) else {
-            return s;
-        };
         let mut get = |k: &str| f.get_mut(k).map(Value::take).unwrap_or_default();
         s.sel = Vec::take(get("sel"));
         let view = String::take(get("view"));
@@ -117,7 +142,7 @@ impl MapState {
         s.tests = Map::take(get("tests"));
         s
     }
-    pub fn save(&self, map: &str) {
+    fn snapshot(&self) -> Value {
         let tests: serde_json::Map<String, Value> = self
             .tests
             .iter()
@@ -128,13 +153,102 @@ impl MapState {
                 )
             })
             .collect();
-        write(
-            &file_for(map),
-            &json!({
-                "sel": self.sel, "view": self.view, "action": self.action, "goals": self.goals, "note": self.note, "details": self.details,
-                "pane_width": self.pane_width, "all_edges": self.all_edges, "overview": self.overview, "tests": tests,
-            }),
-        );
+        json!({
+            "sel": self.sel, "view": self.view, "action": self.action, "goals": self.goals, "note": self.note, "details": self.details,
+            "pane_width": self.pane_width, "all_edges": self.all_edges, "overview": self.overview, "tests": tests,
+        })
+    }
+
+    /// A note, goals, action and selection make up one order. Navigation
+    /// alone must never give another window's note a new target.
+    fn merge(&self, saved: &Self, raw: Value) -> Result<Value, StateError> {
+        let Value::Object(fields) = &raw else {
+            return Err(StateError::Unavailable);
+        };
+        let mut disk = Self::parse(fields.clone());
+        let draft =
+            |a: &Self, b: &Self| a.note != b.note || a.action != b.action || a.goals != b.goals;
+        let theirs = draft(&disk, saved);
+        if draft(self, saved) {
+            if theirs && (draft(self, &disk) || self.sel != disk.sel) {
+                return Err(StateError::Conflict);
+            }
+            disk.sel.clone_from(&self.sel);
+            disk.goals.clone_from(&self.goals);
+            disk.note.clone_from(&self.note);
+            disk.action.clone_from(&self.action);
+        } else if !theirs && self.sel != saved.sel {
+            disk.sel.clone_from(&self.sel);
+        }
+        if self.view != saved.view {
+            disk.view.clone_from(&self.view);
+        }
+        if self.details != saved.details {
+            disk.details = self.details;
+        }
+        if self.all_edges != saved.all_edges {
+            disk.all_edges = self.all_edges;
+        }
+        if self.pane_width != saved.pane_width {
+            disk.pane_width = self.pane_width;
+        }
+        if self.overview != saved.overview {
+            disk.overview = self.overview;
+        }
+        for key in saved.tests.keys().chain(self.tests.keys()) {
+            let old = saved.tests.get(key);
+            let local = self.tests.get(key);
+            let current = disk.tests.get(key);
+            if local == old || local == current {
+                continue;
+            }
+            if current != old {
+                return Err(StateError::Conflict);
+            }
+            match local {
+                Some(test) => {
+                    disk.tests.insert(key.clone(), test.clone());
+                }
+                None => {
+                    disk.tests.shift_remove(key);
+                }
+            }
+        }
+        let Value::Object(mut all) = raw else {
+            unreachable!()
+        };
+        if let Value::Object(known) = disk.snapshot() {
+            all.extend(known);
+        }
+        Ok(Value::Object(all))
+    }
+
+    pub fn save(&self, map: &str, saved: &mut Self) -> Result<(), StateError> {
+        let file = file_for(map);
+        if saved == self && file.is_file() {
+            return Ok(());
+        }
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(file.with_extension("lock"))?;
+        lock.try_lock().map_err(|_| StateError::Unavailable)?;
+        let value = match std::fs::read(&file) {
+            Ok(raw) => self.merge(
+                saved,
+                serde_json::from_slice(&raw).map_err(|_| StateError::Unavailable)?,
+            )?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.snapshot(),
+            Err(e) => return Err(e.into()),
+        };
+        write(&file, &value)?;
+        saved.clone_from(self);
+        Ok(())
     }
 }
 
@@ -174,12 +288,73 @@ impl WindowState {
         }
     }
     pub fn save(&self) {
-        write(
+        let _ = write(
             &window_file(),
             &json!({
                 "w": self.width, "h": self.height, "max": self.maximized, "theme": self.theme, "motion": self.motion,
                 "requirements": self.requirements, "assembly": self.assembly, "language": self.language, "tips": self.tips,
             }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_preserves_the_other_windows_selection_and_draft() {
+        let base = MapState::default();
+        let written = MapState {
+            note: "for A2".into(),
+            sel: vec!["A2".into()],
+            ..base.clone()
+        };
+        let local = MapState {
+            view: "flow".into(),
+            sel: vec!["A3".into()],
+            ..base.clone()
+        };
+        let mut saved = written.snapshot();
+        saved["future"] = json!("keep");
+        let merged = local.merge(&base, saved).unwrap();
+        assert_eq!(merged["note"], "for A2");
+        assert_eq!(merged["sel"], json!(["A2"]));
+        assert_eq!(merged["view"], "flow");
+        assert_eq!(merged["future"], "keep");
+        let edited = MapState {
+            note: "for A3".into(),
+            ..local.clone()
+        };
+        assert_eq!(edited.merge(&local, merged), Err(StateError::Conflict));
+        assert_eq!(
+            edited.merge(&local, Value::Null),
+            Err(StateError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn commands_merge_by_test_name_and_preserve_removals() {
+        let mut base = MapState::default();
+        let command = |name: &str| SavedTest {
+            program: name.into(),
+            args: vec!["a b".into()],
+            timeout: 8,
+        };
+        base.tests.insert("old".into(), command("old"));
+        let mut disk = base.clone();
+        disk.tests.shift_remove("old");
+        disk.tests.insert("lint".into(), command("lint"));
+        let mut local = base.clone();
+        local.tests.insert("build".into(), command("build"));
+        let result = local.merge(&base, disk.snapshot()).unwrap();
+        assert!(result["tests"].get("old").is_none());
+        assert_eq!(result["tests"]["lint"]["program"], "lint");
+        assert_eq!(result["tests"]["build"]["args"], json!(["a b"]));
+        local.tests.insert("lint".into(), command("new"));
+        assert_eq!(
+            local.merge(&base, disk.snapshot()),
+            Err(StateError::Conflict)
         );
     }
 }

@@ -408,7 +408,7 @@ impl Facts {
     }
 }
 
-fn analyze(file: &str, src: &str, ext: &str) -> Option<Facts> {
+fn syntax_tree(src: &str, ext: &str) -> Option<tree_sitter::Tree> {
     let language = match ext {
         "py" => tree_sitter_python::LANGUAGE,
         "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
@@ -417,7 +417,15 @@ fn analyze(file: &str, src: &str, ext: &str) -> Option<Facts> {
     };
     let mut parser = Parser::new();
     parser.set_language(&language.into()).ok()?;
-    let tree = parser.parse(src, None)?;
+    parser.parse(src, None)
+}
+
+pub(crate) fn route_tree(file: &str, src: &str) -> Option<tree_sitter::Tree> {
+    syntax_tree(src, extension(file)?)
+}
+
+fn analyze(file: &str, src: &str, ext: &str) -> Option<Facts> {
+    let tree = syntax_tree(src, ext)?;
     analyze_tree(file, src, ext, &tree)
 }
 

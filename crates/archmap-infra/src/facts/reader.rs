@@ -129,6 +129,7 @@ mod here {
     use std::{
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
+        sync::atomic::{AtomicBool, Ordering},
     };
 
     /// The reader beside this program (see `choose`).
@@ -144,8 +145,8 @@ mod here {
     }
 
     /// Whether `binary` is the reader pinned for this platform, and can run. Errors say what is wrong and how to fix it.
-    pub(in crate::facts) fn check(binary: &Path) -> Result<(), String> {
-        checked(binary, || {
+    pub(in crate::facts) fn check(binary: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        checked(binary, cancel, || {
             crate::paths::cache_dir()
                 .ok()
                 .map(|dir| dir.join("cbm-digest.json"))
@@ -156,6 +157,7 @@ mod here {
     /// cache folder creates it).
     pub(super) fn checked(
         binary: &Path,
+        cancel: &AtomicBool,
         store: impl FnOnce() -> Option<PathBuf>,
     ) -> Result<(), String> {
         let Some(pin) = PIN else {
@@ -185,7 +187,7 @@ mod here {
                 said("cbm-not-executable")
             ));
         }
-        if !pinned(binary, pin.sha, store())? {
+        if !pinned(binary, pin.sha, store(), cancel)? {
             return Err(format!("ENGINE_ERROR: {}", said("cbm-unverified")));
         }
         Ok(())
@@ -206,7 +208,12 @@ mod here {
     /// Whether the file is the pinned build. Hashing the 270 MB reader takes a good part of a second, so a digest that
     /// matched is kept in `store` (`cbm-digest.json` in the cache folder) with the file's key and reused while the key
     /// is the same.
-    fn pinned(binary: &Path, pin: &str, store: Option<PathBuf>) -> Result<bool, String> {
+    fn pinned(
+        binary: &Path,
+        pin: &str,
+        store: Option<PathBuf>,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
         let path = dunce::canonicalize(binary).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
         let file = key(&path)?;
         let kept = store
@@ -218,7 +225,7 @@ mod here {
         if kept_digest(&kept, &file) == Some(pin) {
             return Ok(true);
         }
-        let digest = crate::git::digest_file(&path)?;
+        let digest = crate::git::digest_file_until(&path, || cancel.load(Ordering::Acquire))?;
         if digest != pin {
             return Ok(false);
         }
@@ -325,7 +332,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         // The digests go to a store of the test's own, so the user's cache folder is never made.
         let store = temp.path().join("store/cbm-digest.json");
-        let check = |binary: &Path| here::checked(binary, || Some(store.clone()));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let check = |binary: &Path| here::checked(binary, &cancel, || Some(store.clone()));
         let missing = temp.path().join("codebase-memory-mcp");
         let error = check(&missing).unwrap_err();
         assert!(error.starts_with("ENGINE_UNAVAILABLE: "), "{error}");

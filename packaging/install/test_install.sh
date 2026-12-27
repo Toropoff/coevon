@@ -436,16 +436,17 @@ expect "uninstall again says it is not installed" contains "$out" "not installed
 # add_window VERSION LABEL: puts a stand-in window and service into a release.
 add_window() {
     aw_dir=$rel/src-$1-$2/Coevon-$1-$2
-    printf 'service %s\n' "$1" >"$aw_dir/coevon-host"
+    # Use real scripts so the checks exercise launch as well as permissions.
+    printf '%s\n' '#!/bin/sh' "echo 'service $1'" >"$aw_dir/coevon-host"
     case $2 in
     macos-*)
         mkdir -p "$aw_dir/Coevon.app/Contents/MacOS"
-        printf 'window %s\n' "$1" >"$aw_dir/Coevon.app/Contents/MacOS/coevon-desktop"
+        printf '%s\n' '#!/bin/sh' "echo 'window $1'" >"$aw_dir/Coevon.app/Contents/MacOS/coevon-desktop"
         printf 'plist\n' >"$aw_dir/Coevon.app/Contents/Info.plist"
         ;;
     *)
         mkdir -p "$aw_dir/desktop"
-        printf 'window %s\n' "$1" >"$aw_dir/coevon-desktop"
+        printf '%s\n' '#!/bin/sh' "echo 'window $1'" >"$aw_dir/coevon-desktop"
         cp "$here/../unix/desktop/io.github.rockpunkgod.Coevon.desktop" "$here/../unix/desktop/io.github.rockpunkgod.Coevon.png" "$aw_dir/desktop/"
         ;;
     esac
@@ -476,8 +477,10 @@ expect "still without GTK it is already installed" contains "$out" "already inst
 out=$(install_with main_with_gtk --no-modify-path --archive "$rel/Coevon-9.8.0-linux-x86_64.tar.gz" 2>&1)
 expect "once GTK is there, running it again puts the window in the menu" grep -qxF "Exec=\"$prefix/bin/coevon-desktop\" %f" "$entry"
 expect "the window has its picture" [ -f "$prefix/share/icons/hicolor/256x256/apps/io.github.rockpunkgod.Coevon.png" ]
-expect "the window and the service can be started" [ -x "$prefix/bin/coevon-desktop" ]
-expect "the service can be started" [ -x "$prefix/bin/coevon-host" ]
+expect "the window is executable" [ -x "$prefix/bin/coevon-desktop" ]
+expect "the service is executable" [ -x "$prefix/bin/coevon-host" ]
+expect "the installed window starts" [ "$("$prefix/bin/coevon-desktop")" = 'window 9.8.0' ]
+expect "the installed service starts" [ "$("$prefix/bin/coevon-host")" = 'service 9.8.0' ]
 out=$(install_with main_with_gtk --no-modify-path --archive "$rel/Coevon-9.8.0-linux-x86_64.tar.gz" 2>&1)
 expect "after that it is already installed" contains "$out" "already installed"
 out=$(install_as --no-modify-path --archive "$rel/Coevon-9.9.9-linux-x86_64.tar.gz" 2>&1)
@@ -504,9 +507,10 @@ on_mac() {
 }
 out=$(on_mac --archive "$rel/Coevon-9.8.0-macos-arm64.tar.gz" 2>&1)
 expect "on a Mac the window is in ~/Applications" [ -x "$app/Contents/MacOS/coevon-desktop" ]
+expect "the application launches the installed version" [ "$("$app/Contents/MacOS/coevon-desktop")" = 'window 9.8.0' ]
 expect "and the installer says how to open it" contains "$out" "$app"
 out=$(on_mac --archive "$rel/Coevon-9.8.1-macos-arm64.tar.gz" 2>&1)
-expect "an upgrade replaces it" [ "$(cat "$app/Contents/MacOS/coevon-desktop")" = 'window 9.8.1' ]
+expect "an upgrade launches the replacement" [ "$("$app/Contents/MacOS/coevon-desktop")" = 'window 9.8.1' ]
 expect "and leaves nothing beside it" [ "$(find "$machome/Applications" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -eq 1 ]
 out=$(on_mac --uninstall --yes 2>&1)
 expect "uninstall takes it away" absent "$app" "$machome/.local/bin/coevon-host" "$machome/.local/share/coevon"

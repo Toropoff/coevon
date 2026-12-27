@@ -306,6 +306,19 @@ pub fn resolve(doc: &MapDocument, ws: &Workspace, rows: &[Value]) -> Result<Valu
         })
         .filter(|(_, tokens)| !tokens.is_empty())
         .collect();
+    let mut by_owner: HashMap<&str, Vec<&Value>> = HashMap::new();
+    if !tokens.is_empty() {
+        for row in rows {
+            if matches!(
+                row["status"].as_str(),
+                Some("verified" | "changed" | "relocated")
+            ) {
+                if let Some(owner) = row["owner_id"].as_str() {
+                    by_owner.entry(owner).or_default().push(row);
+                }
+            }
+        }
+    }
     for node in doc.nodes() {
         let mut links = Map::new();
         for item in &node.modules {
@@ -313,8 +326,9 @@ pub fn resolve(doc: &MapDocument, ws: &Workspace, rows: &[Value]) -> Result<Valu
             links.insert(module.into(),json!({"how":if how.is_empty(){"用"}else{how},"auto":false,"evidence":"manual","certainty":"resolved"}));
         }
         let anchored = node.extra.contains_key("anchors");
+        let locations = by_owner.get(node.id.as_str());
         let has_source = if anchored {
-            !rows.is_empty()
+            locations.is_some()
         } else {
             node.code
                 .iter()
@@ -333,13 +347,7 @@ pub fn resolve(doc: &MapDocument, ws: &Workspace, rows: &[Value]) -> Result<Valu
             .collect();
         if !pending.is_empty() {
             if anchored {
-                for row in rows.iter().filter(|r| {
-                    r["owner_id"] == node.id
-                        && matches!(
-                            r["status"].as_str(),
-                            Some("verified" | "changed" | "relocated")
-                        )
-                }) {
+                for row in locations.into_iter().flatten() {
                     let location = &row["source"];
                     let Some((file, (lo, hi))) = location["file"].as_str().zip(
                         location["range"]["start_line"]
@@ -430,8 +438,6 @@ pub fn project(doc: &MapDocument, ws: &Workspace) -> Result<Value, String> {
     }
 }
 pub fn edges(doc: &MapDocument, links: &Value) -> Vec<Edge> {
-    let mut edges = doc.edges();
-    edges.retain(|edge| edge.kind != "uses");
     let mut uses = vec![];
     for node in doc.nodes() {
         let Some(modules) = links[&node.id].as_object() else {
@@ -456,20 +462,15 @@ pub fn edges(doc: &MapDocument, links: &Value) -> Vec<Edge> {
                 metadata,
                 trace_only: false,
             };
-            uses.push(edge.clone());
             if label == "用" {
+                uses.push(edge.clone());
                 std::mem::swap(&mut edge.source, &mut edge.target);
                 edge.trace_only = true;
-                uses.push(edge);
             }
+            uses.push(edge);
         }
     }
-    let position = edges
-        .iter()
-        .position(|edge| edge.kind == "via")
-        .unwrap_or(edges.len());
-    edges.splice(position..position, uses);
-    edges
+    doc.edges_with_uses(uses)
 }
 
 #[cfg(test)]

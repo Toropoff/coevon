@@ -44,6 +44,21 @@ cargo test --locked --manifest-path desktop/core/Cargo.toml
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+### Optional regression checks
+
+Use the original [Linux 7.3 source archive](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz) and the CBM 0.9.0 executable shipped with Coevon to check IPv4 function ranges, calls and fingerprints. Cache Cargo dependencies first. The script verifies both inputs and builds a temporary index offline without compiling Linux.
+
+```powershell
+python tests/ipv4_replay.py --archive ./linux-7.3.tar.xz --reader ./payload/tools/cbm-0.9.0/codebase-memory-mcp.exe
+```
+
+Run the Windows state and transport tests with .NET 10. For the WinUI checks use a separate desktop, PowerShell 7.4 or later and the full extracted release. The script creates its own projects and profile.
+
+```powershell
+dotnet run --project tests/window_state/WindowState.csproj -c Release
+./packaging/windows/window-state-smoke.ps1 -Desktop ./payload/coevon-desktop.exe
+```
+
 ---
 
 ## Repository Layout

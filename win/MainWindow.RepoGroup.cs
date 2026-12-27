@@ -26,7 +26,8 @@ public sealed partial class MainWindow
 
     void Trail(string map, string? repo)
     {
-        if (trailAt >= 0 && string.Equals(trail[trailAt].Map, map, StringComparison.OrdinalIgnoreCase)) return;
+        if (trailAt >= 0 && SamePath(trail[trailAt].Map, map)
+            && string.Equals(trail[trailAt].Repo, repo, StringComparison.OrdinalIgnoreCase)) return;
         trail.RemoveRange(trailAt + 1, trail.Count - trailAt - 1);
         trail.Add((map, repo));
         if (trail.Count > 50) trail.RemoveAt(0);
@@ -36,17 +37,21 @@ public sealed partial class MainWindow
     bool WalkTrail(int step)
     {
         var next = trailAt + step;
-        if (next < 0 || next >= trail.Count) return false;
-        trailAt = next;
+        if (walkingTrail || next < 0 || next >= trail.Count) return false;
         var (map, repo) = trail[next];
         walkingTrail = true;
-        _ = WalkTo(map, repo);
+        _ = WalkTo(map, repo, next);
         return true;
     }
 
-    async Task WalkTo(string map, string? repo)
+    async Task WalkTo(string map, string? repo, int next)
     {
-        try { await OpenMap(map, repo); }
+        try
+        {
+            await OpenMap(map, repo);
+            if (SamePath(mapPath, map) && string.Equals(repoPath, repo, StringComparison.OrdinalIgnoreCase))
+                trailAt = next;
+        }
         finally { walkingTrail = false; }
     }
     StackPanel? groupRows;

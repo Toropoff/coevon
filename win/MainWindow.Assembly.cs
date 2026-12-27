@@ -162,10 +162,13 @@ public sealed partial class MainWindow
         var said = string.Join(Tr.T("assembly-warning-sep"), changed.Select(c => c.Files.Count > 3
             ? Tr.T("assembly-source-more", ("name", c.Name), ("files", string.Join(Tr.T("list-sep"), c.Files.Take(3))), ("count", c.Files.Count))
             : Tr.T("assembly-source-files", ("name", c.Name), ("files", string.Join(Tr.T("list-sep"), c.Files)))));
+        if (said.Length > 0) said = Tr.T("assembly-source-changed", ("said", said));
+        if (made is { State: "ready", Problem: { Length: > 0 } problem })
+            said = said.Length == 0 ? problem : said + "\n" + problem;
         if (said != sourcesSaid)
         {
             sourcesSaid = said;
-            if (said.Length > 0) ShowMessage(Tr.T("assembly-source-changed", ("said", said)), error: true);
+            if (said.Length > 0) ShowMessage(said, error: true);
         }
         if (!orderAsked || made == null || made.State == "writing") return;
         orderAsked = false;
@@ -173,7 +176,7 @@ public sealed partial class MainWindow
         {
             CopyText(made.Text, Tr.T("assembly-copied"));
             // The order's files become its scope: the changes page tells apart what falls outside it.
-            if (made.Files is { Count: > 0 } files) _ = Quietly("orderScope", new { files, label = Tr.T("assembly-order-label") });
+            if (made.Files is { Count: > 0 } files) _ = Quietly("orderScope", new { files, revision = made.Revision, label = Tr.T("assembly-order-label") });
         }
         else ShowMessage(made.Problem ?? Tr.T("assembly-not-written"), error: true);
     }

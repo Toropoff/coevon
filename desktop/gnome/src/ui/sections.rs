@@ -74,10 +74,10 @@ impl Sections {
                 }
                 self.rows.borrow().values().for_each(|r| r.clear());
             }
-            if let Some(f) = first {
-                if shown.insert(format!("first|{f}")) {
-                    open.insert(f);
-                }
+            if let Some(f) = first
+                && shown.insert(format!("first|{f}"))
+            {
+                open.insert(f);
             }
             for t in next.iter().filter(|t| t.problem && !collapsed) {
                 if shown.insert(format!("{}|{}", t.id, t.count)) {

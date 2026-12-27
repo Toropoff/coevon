@@ -13,13 +13,18 @@ use crate::{evidence::source_identity, git::digest_file, Workspace};
 use archmap_core::Snapshot;
 pub use functions::{End, Function};
 pub use manifest::safe_file;
+#[cfg(not(windows))]
 use process_wrap::std::{ChildWrapper, CommandWrap, KillOnDrop};
+#[cfg(not(windows))]
+use std::process::Stdio;
+#[cfg(windows)]
+mod windows_reader;
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -29,6 +34,8 @@ use std::{
 use tempfile::TempDir;
 /// Whether the code reader reads a file as code, by its extension.
 pub use unreadable::parsed as is_source_file;
+#[cfg(windows)]
+use windows_reader::{spawn_engine, EngineChild};
 #[cfg(windows)]
 const CBM_SHA: &str = "sha256:9a205fa5ae759fbc866bfe1554f0c05a303be9ae6e0a00f94d875dc0c25e0680";
 /// The one-line installer for macOS and Linux, which also brings the pinned reader.
@@ -69,17 +76,31 @@ pub struct Reader {
 impl Reader {
     /// Whether `binary` is the pinned reader and can run. The errors are the ones `Index::refresh` gives.
     pub fn check(binary: &Path) -> Result<Self, String> {
+        Self::check_until(binary, &AtomicBool::new(false))
+    }
+
+    fn check_until(binary: &Path, cancel: &AtomicBool) -> Result<Self, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("CANCELLED".into());
+        }
         #[cfg(windows)]
         {
             if !binary.is_absolute() || matches!(binary.try_exists(), Ok(false)) {
                 return Err("ENGINE_UNAVAILABLE: expected CBM Windows amd64 0.9.0".into());
             }
-            if digest_file(binary).as_deref() != Ok(CBM_SHA) {
+            let digest = crate::git::digest_file_until(binary, || cancel.load(Ordering::Acquire));
+            if digest.as_deref() != Ok(CBM_SHA) {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("CANCELLED".into());
+                }
                 return Err("ENGINE_ERROR: cannot verify the installed code reader".into());
             }
         }
         #[cfg(not(windows))]
-        reader::check(binary)?;
+        reader::check(binary, cancel)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("CANCELLED".into());
+        }
         Ok(Self {
             path: binary.to_path_buf(),
         })
@@ -188,7 +209,7 @@ impl Index {
             return Err("CANCELLED".into());
         }
         progress("listing");
-        let reader = Reader::check(binary)?;
+        let reader = Reader::check_until(binary, &cancel)?;
         Self::read_with(
             &|| Ok(reader.clone()),
             ws,
@@ -258,7 +279,11 @@ impl Index {
             .replace('\\', "/");
         let snapshot = Snapshot {
             repo_path: ws.repo.to_string_lossy().into(),
-            root: if root.is_empty() { ".".into() } else { root.clone() },
+            root: if root.is_empty() {
+                ".".into()
+            } else {
+                root.clone()
+            },
             commit: contents.commit,
             worktree_fingerprint: contents.workspace_snapshot,
             index_id: name.clone(),
@@ -270,8 +295,16 @@ impl Index {
             coverage_details: serde_json::Map::from_iter([
                 ("unreadable".into(), json!(contents.gaps)),
                 ("file_count".into(), json!(contents.manifest.len())),
-                ("scope_policy".into(), json!("tracked + unignored files, including ancestor ignore files; excludes binary/build products, caches and generated map views")),
-                ("normalizer_by_language".into(), json!({"python":python::VERSION,"c":"token-v1","cpp":"token-v1"})),
+                (
+                    "scope_policy".into(),
+                    json!(
+                        "tracked + unignored files, including ancestor ignore files; excludes binary/build products, caches and generated map views"
+                    ),
+                ),
+                (
+                    "normalizer_by_language".into(),
+                    json!({"python":python::VERSION,"c":"token-v1","cpp":"token-v1"}),
+                ),
             ]),
         };
         let prefix = if root.is_empty() {
@@ -506,11 +539,10 @@ impl Index {
             .arg(input.strip_prefix(parent).unwrap())
             .args(["--format", "json"])
             .env("CBM_CACHE_DIR", dir)
-            .env("CBM_INDEX_SUPERVISOR", "0")
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .stdout(fs::File::create(&output).map_err(|e| e.to_string())?);
-        let mut child = spawn_engine(command).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
+            .env("CBM_INDEX_SUPERVISOR", "0");
+        let result_file = fs::File::create(&output).map_err(|e| e.to_string())?;
+        let mut child =
+            spawn_engine(command, Some(result_file)).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
         let stderr = child
             .stderr()
             .take()
@@ -1272,12 +1304,21 @@ fn left_behind(name: &str, age: Option<Duration>, running: impl Fn(u32) -> bool)
     }
 }
 
-fn spawn_engine(command: Command) -> std::io::Result<Box<dyn ChildWrapper>> {
+#[cfg(not(windows))]
+type EngineChild = dyn ChildWrapper;
+
+#[cfg(not(windows))]
+fn spawn_engine(
+    mut command: Command,
+    output: Option<fs::File>,
+) -> std::io::Result<Box<EngineChild>> {
+    command.stdin(Stdio::null());
+    if let Some(file) = output {
+        command.stderr(Stdio::piped()).stdout(file);
+    } else {
+        command.stderr(Stdio::null()).stdout(Stdio::null());
+    }
     let mut wrapped = CommandWrap::from(command);
-    #[cfg(windows)]
-    wrapped
-        .wrap(process_wrap::std::CreationFlags(0x08000000))
-        .wrap(process_wrap::std::JobObject);
     #[cfg(unix)]
     wrapped.wrap(process_wrap::std::ProcessGroup::leader());
     wrapped.wrap(KillOnDrop).spawn()
@@ -1287,7 +1328,7 @@ fn spawn_engine(command: Command) -> std::io::Result<Box<dyn ChildWrapper>> {
 mod engine_tree_tests;
 
 fn wait_for_engine(
-    child: &mut dyn ChildWrapper,
+    child: &mut EngineChild,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<std::process::ExitStatus, String> {
@@ -1315,6 +1356,24 @@ fn wait_for_engine(
 #[cfg(test)]
 mod supervision_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_at_listing_precedes_reader_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::for_source(dir.path()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = Index::refresh_reporting(
+            &dir.path().join("missing-reader"),
+            &ws,
+            None,
+            cancel.clone(),
+            &|stage| {
+                assert_eq!(stage, "listing");
+                cancel.store(true, Ordering::Release);
+            },
+        );
+        assert!(matches!(result, Err(ref error) if error == "CANCELLED"));
+    }
 
     fn diagnostic_index() -> Index {
         let repo = dunce::canonicalize(std::env::var("ARCHMAP_DIAG_REPO").unwrap()).unwrap();
@@ -1619,28 +1678,16 @@ mod supervision_tests {
     fn cancelled_and_timed_out_processes_are_reaped() {
         for cancel in [true, false] {
             #[cfg(windows)]
-            let mut command = {
-                // The fixture only needs to stay alive; ICMP can be disabled on an offline machine.
-                let mut cmd = Command::new("powershell.exe");
-                cmd.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Start-Sleep -Seconds 15",
-                ]);
-                cmd
-            };
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(windows)]
+            let command = engine_tree_tests::fixture(dir.path());
             #[cfg(not(windows))]
-            let mut command = {
+            let command = {
                 let mut cmd = Command::new("sleep");
                 cmd.arg("15");
                 cmd
             };
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let mut child = spawn_engine(command).unwrap();
+            let mut child = spawn_engine(command, None).unwrap();
             let flag = Arc::new(AtomicBool::new(false));
             let setter = flag.clone();
             let handle = std::thread::spawn(move || {
@@ -1671,12 +1718,8 @@ mod supervision_tests {
     fn dropping_the_engine_kills_its_whole_process_group() {
         use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
         let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 30 & sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = spawn_engine(command).unwrap();
+        command.args(["-c", "sleep 30 & sleep 30"]);
+        let child = spawn_engine(command, None).unwrap();
         let group = Pid::from_raw(child.id() as i32);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(killpg(group, None), Ok(()), "the group runs");

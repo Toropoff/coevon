@@ -8,16 +8,20 @@ import CoevonCore
     private var maps: [(map: String, repo: String?)] = []
     private var at = 0
 
-    func step(_ map: String, _ repo: String?) {
-        if maps.indices.contains(at), samePath(maps[at].map, map) { return }
+    func step(_ map: String, _ repo: String?, history: Int?) {
+        let index = history ?? at
+        if maps.indices.contains(index), samePath(maps[index].map, map), maps[index].repo == repo {
+            at = index
+            return
+        }
         maps = Array(maps.prefix(at + 1)).suffix(49) + [(map, repo)]
         at = maps.count - 1
     }
-    func walk(_ by: Int) -> (map: String, repo: String?)? {
-        guard maps.indices.contains(at + by) else { return nil }
-        // Opening it finds itself here already, so the maps after it stay.
-        at += by
-        return maps[at]
+    func walk(_ by: Int) -> (index: Int, map: String, repo: String?)? {
+        let index = at + by
+        guard maps.indices.contains(index) else { return nil }
+        // Wait for the host to accept the new project before advancing.
+        return (index, maps[index].map, maps[index].repo)
     }
 }
 
@@ -80,7 +84,7 @@ import CoevonCore
     }
     static func walk(_ by: Int) -> Bool {
         guard let next = app.trail.walk(by) else { return false }
-        go { await app.open(next.map, repo: next.repo) }
+        go { await app.open(next.map, repo: next.repo, history: next.index) }
         return true
     }
     static func showLibrary() { Library.show() }

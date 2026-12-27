@@ -38,7 +38,11 @@ pub fn add_step(
         .as_array_mut()
         .ok_or(say("assembly-plan-new-project-s-map", &[]))?;
     if !list.iter().any(|s| s["name"] == source.name.as_str()) {
-        list.push(json!({"name": source.name, "url": source.url}));
+        let url = source
+            .url
+            .as_deref()
+            .and_then(crate::repo_group::git::shareable_url);
+        list.push(json!({"name": source.name, "url": url}));
     }
     let stages = map
         .as_object_mut()
@@ -128,11 +132,12 @@ mod tests {
         let mut map = json!({"schema": 2, "project": "新板子", "stages": []});
         let source = Source {
             name: "motor-fw".into(),
-            url: Some("https://example.invalid/fw.git".into()),
+            url: Some("https://private@example.invalid/fw.git?token=private".into()),
         };
         let node = json!({"id": "B3", "title": "PID 控制", "what": "按目标速度算占空比", "code": ["Core/Src/motor.c:pid_update"]});
         let id = add_step(&mut map, &source, "abc123", &node, "A").unwrap();
         assert_eq!(id, "A1");
+        assert_eq!(map["sources"][0]["url"], "https://example.invalid/fw.git");
         let again = add_step(&mut map, &source, "abc123", &node, "A").unwrap();
         assert_eq!(again, "A2");
         assert_eq!(map["sources"].as_array().unwrap().len(), 1);

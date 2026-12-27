@@ -330,10 +330,10 @@ impl SignalOverlay {
                     .map(|&i: &usize| report.nodes[i].steps.as_slice())
             };
             // A shared file never becomes a complete graph of unrelated steps.
-            if let (Some([a]), Some([b])) = (of(e.from), of(e.to)) {
-                if a != b {
-                    o.links.push((a.clone(), b.clone(), e.kind.clone()));
-                }
+            if let (Some([a]), Some([b])) = (of(e.from), of(e.to))
+                && a != b
+            {
+                o.links.push((a.clone(), b.clone(), e.kind.clone()));
             }
         }
         o.report = report;

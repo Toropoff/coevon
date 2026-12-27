@@ -482,8 +482,16 @@ class Window(Chain):
         self.beside = checkout(self.other)
         self.drive("window-3", "tasks")
         note("window: opened again, merge form cancelled and made again, merge, undo")
+        # This checkout has never been shown. The launch page must survive
+        # the later map load, even if the person never changes pages.
+        maps = self.root / "state/window/maps"
+        previous = set(maps.glob("*.json"))
         self.drive("window-4", "tasks", self.elsewhere)
-        note("window: another project with the same steps shows none of these tasks")
+        created = set(maps.glob("*.json")) - previous
+        expect(len(created) == 1, "the second checkout has its own window state", created)
+        stored = json.loads(next(iter(created)).read_bytes())
+        expect(stored.get("view") == "tasks", "the page requested at launch is saved", stored.get("view"))
+        note("window: another project with the same steps shows none of these tasks and keeps its launch page")
         expect(not self.model.problems, "the script", self.model.problems)
 
     def features(self):

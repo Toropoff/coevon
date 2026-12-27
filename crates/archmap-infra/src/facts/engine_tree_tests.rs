@@ -1,9 +1,9 @@
 use super::*;
-use std::{env, sync::mpsc, thread};
+use std::{env, process::Stdio, sync::mpsc, thread};
 
 const FIXTURE: &str = "facts::engine_tree_tests::process_fixture";
 
-fn fixture(dir: &Path) -> Command {
+pub(super) fn fixture(dir: &Path) -> Command {
     let mut cmd = Command::new(env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", FIXTURE])
         .env("ARCHMAP_ENGINE_TREE_FIXTURE", dir)
@@ -19,10 +19,16 @@ fn process_fixture() {
         return;
     };
     if let Some(mode) = env::var_os("ARCHMAP_ENGINE_TREE_PARENT") {
-        let mut child = fixture(&dir)
-            .env_remove("ARCHMAP_ENGINE_TREE_PARENT")
-            .spawn()
-            .unwrap();
+        let mut command = fixture(&dir);
+        command.env_remove("ARCHMAP_ENGINE_TREE_PARENT");
+        if mode == "owner-exits" {
+            use std::os::windows::io::AsHandle;
+            let output = std::io::stdout().as_handle().try_clone_to_owned().unwrap();
+            let _reader = spawn_engine(command, Some(output.into())).unwrap();
+            // Skip destructors, just like a caller killed during shutdown.
+            std::process::exit(0);
+        }
+        let mut child = command.spawn().unwrap();
         if mode == "exit-first" {
             std::process::exit(0);
         }
@@ -45,11 +51,10 @@ fn cancellation_and_timeout_reap_descendants_even_after_the_leader_exits() {
     for (cancel, mode) in [(true, "wait"), (false, "exit-first")] {
         let dir = tempfile::tempdir().unwrap();
         let mut command = fixture(dir.path());
-        command
-            .env("ARCHMAP_ENGINE_TREE_PARENT", mode)
-            .stdout(Stdio::piped());
-        let mut group = spawn_engine(command).unwrap();
-        let mut pipe = group.stdout().take().unwrap();
+        command.env("ARCHMAP_ENGINE_TREE_PARENT", mode);
+        let (mut pipe, output) = std::io::pipe().unwrap();
+        let output = fs::File::from(std::os::windows::io::OwnedHandle::from(output));
+        let mut group = spawn_engine(command, Some(output)).unwrap();
         let (done, eof) = mpsc::channel();
         thread::spawn(move || {
             done.send(std::io::copy(&mut pipe, &mut std::io::sink()))
@@ -77,5 +82,32 @@ fn cancellation_and_timeout_reap_descendants_even_after_the_leader_exits() {
             !dir.path().join("survived").exists(),
             "descendant ran after engine shutdown"
         );
+    }
+}
+
+#[test]
+fn abrupt_owner_exit_does_not_leave_a_reader_holding_the_output_pipe() {
+    use std::os::windows::process::CommandExt;
+    let root = tempfile::tempdir().unwrap();
+    for n in 0..12 {
+        let dir = root.path().join(format!("reader 订单 {n}"));
+        fs::create_dir(&dir).unwrap();
+        let mut owner = fixture(&dir)
+            .env("ARCHMAP_ENGINE_TREE_PARENT", "owner-exits")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = owner.stdout.take().unwrap();
+        let (done, eof) = mpsc::channel();
+        thread::spawn(move || {
+            done.send(std::io::copy(&mut pipe, &mut std::io::sink()))
+                .ok()
+        });
+        assert!(owner.wait().unwrap().success());
+        eof.recv_timeout(Duration::from_secs(3))
+            .expect("reader inherited the pipe beyond the lifetime of its owner")
+            .unwrap();
+        assert!(!dir.join("survived").exists());
     }
 }

@@ -25,7 +25,7 @@ use archmap_infra::{
     agents::{self, Access, AgentEvent, Mcp, Provider, Turn},
     git, map_edit,
     proposal::approval::{self, Change},
-    worktree::Worktree,
+    worktree::{Worktree, EXTERNAL_MAP},
 };
 pub use map_work::{MapKind, MapWork, MAP_CHECK};
 pub use redlines::{Redline, RedlineKind, RedlineReadback};
@@ -562,6 +562,11 @@ impl TaskHost {
             };
             let end = tree::files(&self.work)?;
             let files = tree::delta(&start, &end);
+            if !self.work.map.starts_with(&self.work.repo) && files.contains(EXTERNAL_MAP) {
+                // A changed marker may be an actual Git file. Check before
+                // attributing this delivery to the external map assignment.
+                self.work.changed_files()?;
+            }
             let scope_hash = Some(tree::scope_hash(&a.files, &end)?);
             let content = self.work.snapshot()?;
             let diff = StageDiff::save(
@@ -752,7 +757,7 @@ impl TaskHost {
         if !self.work.map.starts_with(&self.work.repo)
             && git::digest_file(&self.work.map)? != git::digest_file(&self.work.original_map)?
         {
-            changes.insert("@external-map".into());
+            changes.insert(EXTERNAL_MAP.into());
         }
         Ok(changes)
     }

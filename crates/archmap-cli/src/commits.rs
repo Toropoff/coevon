@@ -4,7 +4,7 @@
 use super::{guard::Selection, quick::View};
 use archmap_infra::{git, i18n::say};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -34,11 +34,15 @@ pub fn run(view: &View) -> Result<(), String> {
     let repo = &view.ws.repo;
     let out: Vec<_> = staged(repo)?
         .into_iter()
-        .filter(|file| {
+        .filter(|(file, plain_content)| {
             !selection.covers(file, || {
+                if !plain_content {
+                    return None;
+                }
                 git::run(repo, &["cat-file", "blob", &format!(":0:{file}")]).ok()
             })
         })
+        .map(|(file, _)| file)
         .collect();
     if out.is_empty() {
         return Ok(());
@@ -54,42 +58,40 @@ pub fn run(view: &View) -> Result<(), String> {
 
 /// The files the commit changes itself. What a merge brings in from the other side was decided there, and a rebase
 /// replays commits that were made before.
-fn staged(repo: &Path) -> Result<BTreeSet<String>, String> {
+/// The value indicates whether a content digest can identify an unchanged setup file.
+fn staged(repo: &Path) -> Result<BTreeMap<String, bool>, String> {
     let place = |name: &str| {
         git::text(repo, &["rev-parse", "--git-path", name]).map(|path| repo.join(path))
     };
     if place("rebase-merge")?.is_dir() || place("rebase-apply")?.is_dir() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
-    let names = |out: Vec<u8>| -> Result<BTreeSet<String>, String> {
-        out.split(|b| *b == 0)
-            .filter(|name| !name.is_empty())
-            .map(|name| String::from_utf8(name.to_vec()).map_err(|_| "UTF-8 path".into()))
-            .collect()
+    let against = |commit: Option<&str>| -> Result<BTreeMap<String, bool>, String> {
+        let mut args = vec![
+            "diff",
+            "--ignore-submodules=none",
+            "--cached",
+            "--raw",
+            "--no-color",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+            "--end-of-options",
+        ];
+        args.extend(commit);
+        args.push("--");
+        let raw = git::run(repo, &args)?;
+        Ok(archmap_infra::changes::raw_changes(&raw)?
+            .into_iter()
+            .map(|change| (change.file.to_owned(), change.plain_content()))
+            .collect())
     };
-    if git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
-        return names(git::run(repo, &["ls-files", "--cached", "-z"])?);
-    }
-    let against = |commit: &str| {
-        names(git::run(
-            repo,
-            &[
-                "diff",
-                "--cached",
-                "--name-only",
-                "--no-renames",
-                "--no-ext-diff",
-                "-z",
-                commit,
-                "--",
-            ],
-        )?)
-    };
-    let mut files = against("HEAD")?;
+    // Git compares the index with an empty tree on an unborn branch.
+    let mut files = against(None)?;
     if let Ok(merged) = std::fs::read_to_string(place("MERGE_HEAD")?) {
         for commit in merged.lines() {
-            let changed = against(commit)?;
-            files.retain(|file| changed.contains(file));
+            let changed = against(Some(commit))?;
+            files.retain(|file, _| changed.contains_key(file));
         }
     }
     Ok(files)

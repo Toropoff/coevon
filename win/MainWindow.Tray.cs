@@ -64,9 +64,10 @@ public sealed partial class MainWindow
 
     async Task TrayUndo(bool undo)
     {
+        if (assemblyTarget is not { } target) return;
         try
         {
-            var r = await Host.CallAsync(undo ? "assemblyUndo" : "assemblyRedo");
+            var r = await Host.CallAsync(undo ? "assemblyUndo" : "assemblyRedo", new { map = target });
             ShowMessage(Tr.T(undo ? "tray-undone" : "tray-redone", ("what", Str(r, undo ? "undone" : "redone"))));
         }
         catch (HostClient.HostError e) { ShowMessage(e.Message, error: true); }

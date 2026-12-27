@@ -50,10 +50,44 @@ pub fn plausible_url(url: &str) -> bool {
         && (url.contains("://") || url.contains('@') || Path::new(url).is_absolute())
 }
 
+/// Git may expand an origin into a URL containing credentials. Store only
+/// its reusable address. SSH login names select the account on the server;
+/// an HTTP login alone can itself be a token. Local paths and scp syntax
+/// don't use URL query/fragment syntax.
+pub fn shareable_url(address: &str) -> Option<String> {
+    let address = address.trim();
+    if address.is_empty() || address.chars().any(char::is_control) {
+        return None;
+    }
+    if !address.contains("://") {
+        return Some(address.to_owned());
+    }
+    let mut url = url::Url::parse(address).ok()?;
+    if url.cannot_be_a_base() {
+        return None;
+    }
+    if url.password().is_some() {
+        url.set_password(None).ok()?;
+    }
+    if !url.username().is_empty() && !matches!(url.scheme(), "ssh" | "git+ssh" | "ssh+git") {
+        url.set_username("").ok()?;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
 /// The folder name a clone of this address gets: its last part without `.git`.
 pub fn folder_for(url: &str) -> String {
-    let last = url
-        .trim()
+    let parsed = url
+        .contains("://")
+        .then(|| url::Url::parse(url.trim()).ok());
+    let path = match &parsed {
+        Some(Some(url)) => url.path(),
+        Some(None) => "",
+        None => url.trim(),
+    };
+    let last = path
         .trim_end_matches('/')
         .rsplit(['/', ':', '\\'])
         .next()
@@ -177,8 +211,16 @@ pub enum Pulled {
 /// Fast-forwards a clean checkout to its upstream (as of the last fetch). Refuses, saying why and what to do, when the
 /// checkout has uncommitted changes, has no upstream, or has commits of its own.
 pub fn pull(repo: &Path) -> Result<Pulled, String> {
-    let dirty =
-        !crate::git::run(repo, &["status", "--porcelain=v1", "--untracked-files=no"])?.is_empty();
+    let dirty = !crate::git::run(
+        repo,
+        &[
+            "status",
+            "--ignore-submodules=none",
+            "--porcelain=v1",
+            "--untracked-files=no",
+        ],
+    )?
+    .is_empty();
     if dirty {
         return Err(say("repo-group-git-you-have-uncommitted-changes", &[]));
     }
@@ -190,7 +232,7 @@ pub fn pull(repo: &Path) -> Result<Pulled, String> {
         }
         Standing::Tracking { .. } => {
             let from = text(repo, &["rev-parse", "HEAD"])?;
-            crate::git::run(repo, &["merge", "--ff-only", "--quiet", "@{upstream}"])?;
+            crate::git::fast_forward(repo, "@{upstream}")?;
             let to = text(repo, &["rev-parse", "HEAD"])?;
             Ok(Pulled::Moved { from, to })
         }
@@ -240,6 +282,18 @@ mod tests {
             .collect();
         assert_eq!(found, ["a-firmware", "b-service", "tools/inner"]);
         assert_eq!(folder_for("https://example.invalid/team/fw.git"), "fw");
+        assert_eq!(folder_for("https://private@example.invalid"), "repository");
+        assert_eq!(
+            shareable_url("ssh://git:private@example.invalid:2222/fw.git").as_deref(),
+            Some("ssh://git@example.invalid:2222/fw.git")
+        );
+        for address in [
+            "git@example.invalid:fw.git",
+            "/local/#dir/repo",
+            "D:/local/#dir/repo",
+        ] {
+            assert_eq!(shareable_url(address).as_deref(), Some(address));
+        }
         assert_eq!(
             folder_for("git@example.invalid:team/host-tool.git/"),
             "host-tool"
@@ -247,6 +301,63 @@ mod tests {
         assert!(!plausible_url("--upload-pack=x"));
         assert!(!plausible_url("fw"));
         assert!(plausible_url("git@example.invalid:team/fw.git"));
+    }
+
+    #[test]
+    fn pulling_waits_for_a_bisect_even_with_a_clean_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["commit", "--allow-empty", "-qm", "base"]);
+        let mine = temp.path().join("mine");
+        clone(origin.to_str().unwrap(), &mine, None).unwrap();
+        let base = text(&mine, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["commit", "--allow-empty", "-qm", "next"]);
+        fetch(&mine).unwrap();
+        git(&mine, &["bisect", "start", "--no-checkout"]);
+        assert_eq!(text(&mine, &["status", "--porcelain"]).unwrap(), "");
+        let result = pull(&mine);
+        assert_eq!(
+            text(&mine, &["rev-parse", "HEAD"]).unwrap(),
+            base,
+            "{result:?}"
+        );
+        assert!(result.is_err());
+        git(&mine, &["bisect", "reset"]);
+        assert!(matches!(pull(&mine), Ok(Pulled::Moved { .. })));
+    }
+
+    #[test]
+    fn pulling_preserves_an_ignored_local_copy_and_retries_after_it_is_moved() {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".gitignore"), "local.ini\ncache/\n").unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "base"]);
+        let mine = temp.path().join("mine");
+        clone(origin.to_str().unwrap(), &mine, None).unwrap();
+        let base = text(&mine, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(mine.join("local.ini"), "machine").unwrap();
+        std::fs::write(origin.join("local.ini"), "defaults").unwrap();
+        git(&origin, &["add", "-f", "local.ini"]);
+        git(&origin, &["commit", "-qm", "track settings"]);
+        fetch(&mine).unwrap();
+        let result = pull(&mine);
+        assert_eq!(
+            std::fs::read(mine.join("local.ini")).unwrap(),
+            b"machine",
+            "{result:?}"
+        );
+        assert!(result.is_err());
+        assert_eq!(text(&mine, &["rev-parse", "HEAD"]).unwrap(), base);
+        std::fs::create_dir(mine.join("cache")).unwrap();
+        std::fs::rename(mine.join("local.ini"), mine.join("cache/mine")).unwrap();
+        assert!(matches!(pull(&mine), Ok(Pulled::Moved { .. })));
+        assert_eq!(std::fs::read(mine.join("local.ini")).unwrap(), b"defaults");
+        assert_eq!(std::fs::read(mine.join("cache/mine")).unwrap(), b"machine");
     }
 
     #[test]

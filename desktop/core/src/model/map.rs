@@ -58,7 +58,7 @@ records! {
         candidate: Option<Value>, snapshot: Option<Value>,
     }
     Resolved {
-        check_incomplete: bool, anchors: Vec<AnchorDiagnostic>, links: Map<Map<LinkInfo>>, edges: Vec<Edge>,
+        state_scope: Option<String>, check_incomplete: bool, anchors: Vec<AnchorDiagnostic>, links: Map<Map<LinkInfo>>, edges: Vec<Edge>,
         problems: Vec<String>, traces: Map<TracePair>, team: TeamInfo,
     }
     /// Who changes which code: the standing split, or the map's own "team".
@@ -462,7 +462,7 @@ impl MapData {
     /// The names the project gives its roles; true when they changed.
     pub fn set_display_roles(&self, project: Option<&super::host_types::ProjectState>) -> bool {
         let roles = project
-            .filter(|p| same_path(&p.map, &self.path))
+            .filter(|p| same_path(&p.map, &self.path) && same_path(&p.repo, self.repo()))
             .map(|p| p.roles.clone())
             .unwrap_or_default();
         self.display_roles.replace(roles.clone()) != roles
@@ -526,6 +526,13 @@ impl MapData {
         full(&Path::new(self.repo()).join(inside).to_string_lossy())
             .to_string_lossy()
             .into_owned()
+    }
+    /// Storage identity only. The CLI supplies a scope for a different checkout.
+    pub fn state_key(&self) -> String {
+        match &self.doc.resolved.state_scope {
+            Some(scope) if !scope.is_empty() => format!("{}/{scope}", self.path),
+            _ => self.path.clone(),
+        }
     }
     pub fn repo(&self) -> &str {
         &self.doc.repo

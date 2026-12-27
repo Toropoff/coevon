@@ -72,6 +72,7 @@ impl Project {
                     &[
                         "--no-optional-locks",
                         "status",
+                        "--ignore-submodules=none",
                         "--porcelain",
                         "-z",
                         "--untracked-files=normal",

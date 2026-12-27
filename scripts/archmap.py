@@ -585,12 +585,15 @@ def module_links(map_path, data, resolved_anchors=None):
                 bodies_by_path[path] = BodyLookup(lines, path.suffix.lower())
             body, start = bodies_by_path[path].body_of(symbol, parts[-2] if len(parts) > 1 else '')
             bodies.append((file, start, body, bool(INIT_FUNCTION.search(symbol))))
+        masks = {}
         for mid, toks in tokens.items():
             if mid in links or not toks:
                 continue
             hits = []
-            for file, start, body, is_init in bodies:
-                code = _code_mask(body, file.lower().endswith(('.py', '.pyw')))
+            for body_id, (file, start, body, is_init) in enumerate(bodies):
+                if body_id not in masks:
+                    masks[body_id] = _code_mask(body, file.lower().endswith(('.py', '.pyw')))
+                code = masks[body_id]
                 for i, line in enumerate(body):
                     stripped = line.strip()
                     if not stripped or not code[i] or stripped.startswith(('//', '#', '/*', '* ')):
@@ -641,6 +644,8 @@ def graph_edges(data, links):
         edges += [dict(source=a, target=b, kind='seq') for a, b in zip(ids, ids[1:])]
     main = [s for s in data.get('stages', []) if s.get('main') and s['nodes']]
     for a, b in zip(main, main[1:]):
+        if data.get('main_per_system') and a.get('system') != b.get('system'):
+            continue
         outs = [n['id'] for n in a['nodes']] if a.get('parallel') else [a['nodes'][-1]['id']]
         ins = [n['id'] for n in b['nodes']] if b.get('parallel') else [b['nodes'][0]['id']]
         for s in outs:
@@ -701,6 +706,9 @@ class TraceGraph:
         else:
             first, second = self.via_forward, self.via_backward
         seen = {start: 0}
+        # The last edge controls which outgoing edges are legal. Keep the
+        # shortest distance once, and expand at most twice per node.
+        visited = {(start, True), (start, False)}
         queue = deque([(start, None, 0)])
         while queue:
             node, came, depth = queue.popleft()
@@ -710,9 +718,12 @@ class TraceGraph:
                         continue
                     if kind == 'call_back' and node != start and came != 'via':
                         continue
-                    if target not in seen:
-                        seen[target] = depth + 1
-                        queue.append((target, kind, depth + 1))
+                    state = (target, kind == 'via')
+                    if state in visited:
+                        continue
+                    visited.add(state)
+                    seen.setdefault(target, depth + 1)
+                    queue.append((target, kind, depth + 1))
         del seen[start]
         return seen
 
@@ -916,9 +927,13 @@ def render_html(map_path, data, mlinks):
     page = dict(data, tool=tool_path(), built_at=datetime.now().strftime('%Y-%m-%d %H:%M'),
                 repo=data.get('repo') or str(repo_of(map_path, data)),
                 module_links=mlinks, edges=graph_edges(data, mlinks))
-    blob = json.dumps(page, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
-    title = f'{data["project"]} 架构地图'.replace('&', '&amp;').replace('<', '&lt;')
-    return template.replace('__ARCH_TITLE__', title).replace('/*__ARCH_DATA__*/', blob)
+    blob = json.dumps(page, ensure_ascii=False, separators=(',', ':'))
+    blob = blob.replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
+    title = f'{data["project"]} 架构地图'.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    # Locate both slots in the template before inserting any project text.
+    head, rest = template.split('__ARCH_TITLE__', 1)
+    middle, tail = rest.split('/*__ARCH_DATA__*/', 1)
+    return ''.join((head, title, middle, blob, tail))
 
 
 def build(map_path, data, html=False):

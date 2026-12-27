@@ -273,7 +273,7 @@ impl Chrome {
         let problems = gtk::Button::new();
         problems.add_css_class("flat");
         problems.add_css_class("warning");
-        problems.connect_clicked(|b| crate::entry::show_problems(b));
+        problems.connect_clicked(crate::entry::show_problems);
         let trace = kit::hint("").one_line();
         let map_version = kit::hint("").one_line();
         let zoom_text = gtk::Button::new();
@@ -484,11 +484,12 @@ impl Chrome {
                 return glib::Propagation::Proceed;
             };
             let first = c.results.child().and_then(|l| l.first_child());
-            if key == gdk::Key::Down && c.results.is_visible() {
-                if let Some(f) = first {
-                    f.grab_focus();
-                    return glib::Propagation::Stop;
-                }
+            if key == gdk::Key::Down
+                && c.results.is_visible()
+                && let Some(f) = first
+            {
+                f.grab_focus();
+                return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });

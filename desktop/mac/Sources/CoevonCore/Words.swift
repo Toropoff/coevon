@@ -122,9 +122,10 @@ enum Fluent {
             if !id.isEmpty { out[id] = pieces(lines) }
             (id, lines) = ("", [])
         }
-        var depth = 0
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            if depth == 0, let first = line.first, first != " ", first != "}" {
+        // Swift treats CRLF as a single Character distinct from LF. A new
+        // message also ends an incomplete choice in the previous message.
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
+            if let first = line.first, first != " ", first != "\t", first != "}" {
                 end()
                 if first.isASCII, first.isLetter, let eq = line.range(of: " =") {
                     id = String(line[..<eq.lowerBound])
@@ -133,16 +134,12 @@ enum Fluent {
             } else {
                 lines.append(line)
             }
-            for c in line {
-                if c == "{" { depth += 1 }
-                if c == "}" { depth = max(0, depth - 1) }
-            }
         }
         end()
         return out
     }
 
-    private static func pieces(_ lines: [Substring]) -> [Piece] {
+    private static func pieces(_ lines: [Substring]) -> [Piece]? {
         var lines = lines
         while let last = lines.last, last.allSatisfy({ $0 == " " }) { lines.removeLast() }
         // Words that begin on the line after their id.
@@ -166,7 +163,7 @@ enum Fluent {
     }
 
     /// Words until the end, or inside a choice until the next variant or the closing brace.
-    private static func pattern(_ s: String, _ at: inout String.Index, inside: Bool) -> [Piece] {
+    private static func pattern(_ s: String, _ at: inout String.Index, inside: Bool) -> [Piece]? {
         var out: [Piece] = [], plain = ""
         func flush() {
             if !plain.isEmpty { out.append(.text(plain)) }
@@ -188,7 +185,8 @@ enum Fluent {
             if c == "{" {
                 flush()
                 s.formIndex(after: &at)
-                out.append(placeable(s, &at))
+                guard let value = placeable(s, &at) else { return nil }
+                out.append(value)
             } else {
                 plain.append(c)
                 s.formIndex(after: &at)
@@ -200,39 +198,50 @@ enum Fluent {
     private static func skip(_ s: String, _ at: inout String.Index) {
         while at < s.endIndex, s[at] == " " || s[at] == "\n" { s.formIndex(after: &at) }
     }
-    private static func placeable(_ s: String, _ at: inout String.Index) -> Piece {
+    // A malformed entry must fall through to the next language, without
+    // leaving an empty choice or an invalid default index in the catalog.
+    private static func placeable(_ s: String, _ at: inout String.Index) -> Piece? {
         skip(s, &at)
-        guard at < s.endIndex else { return .text("") }
+        guard at < s.endIndex else { return nil }
         if s[at] == "\"" {
             let from = s.index(after: at)
-            let end = s[from...].firstIndex(of: "\"") ?? s.endIndex
-            at = s[end...].firstIndex(of: "}").map(s.index(after:)) ?? s.endIndex
+            guard let end = s[from...].firstIndex(of: "\"") else { return nil }
+            at = s.index(after: end)
+            skip(s, &at)
+            guard at < s.endIndex, s[at] == "}" else { return nil }
+            s.formIndex(after: &at)
             return .text(String(s[from..<end]))
         }
+        guard s[at] == "$" else { return nil }
         s.formIndex(after: &at)
         let name = String(s[at...].prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+        guard !name.isEmpty else { return nil }
         at = s.index(at, offsetBy: name.count)
         skip(s, &at)
         guard s[at...].hasPrefix("->") else {
-            at = s[at...].firstIndex(of: "}").map(s.index(after:)) ?? s.endIndex
+            guard at < s.endIndex, s[at] == "}" else { return nil }
+            s.formIndex(after: &at)
             return .name(name)
         }
         at = s.index(at, offsetBy: 2)
-        var variants: [(key: String, pieces: [Piece])] = [], otherwise = 0
+        var variants: [(key: String, pieces: [Piece])] = [], otherwise: Int?
         while true {
             skip(s, &at)
             guard at < s.endIndex, s[at] != "}" else { break }
             if s[at] == "*" {
+                guard otherwise == nil else { return nil }
                 otherwise = variants.count
                 s.formIndex(after: &at)
             }
-            guard s[at] == "[", let close = s[at...].firstIndex(of: "]") else { break }
+            guard at < s.endIndex, s[at] == "[", let close = s[at...].firstIndex(of: "]") else { return nil }
             let key = s[s.index(after: at)..<close].trimmingCharacters(in: .whitespaces)
             at = s.index(after: close)
             while at < s.endIndex, s[at] == " " { s.formIndex(after: &at) }
-            variants.append((key, pattern(s, &at, inside: true)))
+            guard !key.isEmpty, let value = pattern(s, &at, inside: true) else { return nil }
+            variants.append((key, value))
         }
-        if at < s.endIndex { s.formIndex(after: &at) }
+        guard at < s.endIndex, let otherwise else { return nil }
+        s.formIndex(after: &at)
         return .choice(name, variants, otherwise: otherwise)
     }
 
@@ -250,7 +259,7 @@ enum Fluent {
             case .choice(let n, let variants, let otherwise):
                 var pick = variants[otherwise]
                 if case .number(let v) = args.first(where: { $0.key == n })?.value {
-                    pick = variants.first { $0.key == String(v) } ?? variants.first { $0.key == plural(abs(v), code) } ?? pick
+                    pick = variants.first { $0.key == String(v) } ?? variants.first { $0.key == plural(v.magnitude, code) } ?? pick
                 }
                 out += fill(pick.pieces, args, code)
             }
@@ -259,7 +268,7 @@ enum Fluent {
     }
 
     /// Unicode's plural rules for whole numbers in our languages.
-    static func plural(_ n: Int, _ code: String) -> String {
+    static func plural(_ n: UInt, _ code: String) -> String {
         let million = n != 0 && n % 1_000_000 == 0
         switch code {
         case "en": return n == 1 ? "one" : "other"
@@ -270,7 +279,7 @@ enum Fluent {
             if ten == 1, hundred != 11 { return "one" }
             return (2...4).contains(ten) && !(12...14).contains(hundred) ? "few" : "many"
         case "ar":
-            if n <= 2 { return ["zero", "one", "two"][n] }
+            if n <= 2 { return ["zero", "one", "two"][Int(n)] }
             return (3...10).contains(n % 100) ? "few" : n % 100 >= 11 ? "many" : "other"
         default: return "other"
         }

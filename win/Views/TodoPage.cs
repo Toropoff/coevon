@@ -31,6 +31,10 @@ public sealed partial class TodoPage : UserControl
     readonly TextBlock strictText = Kit.Hint("", wrap: false);
     readonly ReviewView review;
     readonly Dictionary<string, TextBox> notes = [];
+    readonly Dictionary<(string Key, bool Files), string> pending = [];
+    bool syncingNote;
+    Task<bool>? writing;
+    public bool PendingEdits => pending.Count > 0;
     string sideKey = "";
     int shownRecords = 40;
 
@@ -139,8 +143,13 @@ public sealed partial class TodoPage : UserControl
             (Func<UIElement>)(() => Card(item, i == 0, i == items.Count - 1)))));
         foreach (var key in notes.Keys.Where(key => items.All(item => item.Key != key)).ToList()) notes.Remove(key);
         foreach (var item in items)
-            if (notes.TryGetValue(item.Key, out var box) && box.FocusState == FocusState.Unfocused && Lines(box.Text) != item.Note)
-                box.Text = item.Note;
+            if (notes.TryGetValue(item.Key, out var box) && box.FocusState == FocusState.Unfocused
+                && !pending.ContainsKey((item.NoteKey ?? item.Key, false)) && Lines(box.Text) != item.Note)
+            {
+                syncingNote = true;
+                try { box.Text = item.Note; }
+                finally { syncingNote = false; }
+            }
         ShowSide(todos!);
     }
 
@@ -159,6 +168,7 @@ public sealed partial class TodoPage : UserControl
         ToolTipService.SetToolTip(place, Tr.T("todo-place-tip"));
         place.Click += (_, _) =>
         {
+            if (item.TargetProblem is { } problem) { shell.ShowMessage(problem, error: true); return; }
             List<string> ids = item.Targets.Count > 0 ? item.Targets : item.Step is { } step ? [step] : [];
             if (ids.FirstOrDefault(id => shell.Data?.Has(id) == true) is not { } id) { shell.ShowMessage(Tr.T("todo-not-on-map"), error: true); return; }
             shell.Select(ids, focus: id);
@@ -209,7 +219,7 @@ public sealed partial class TodoPage : UserControl
             };
             AutomationProperties.SetName(note, Tr.T("todo-note-name", ("item", Label(item))));
             ScrollViewer.SetVerticalScrollBarVisibility(note, ScrollBarVisibility.Auto);
-            Debounced(note, text => shell.Ask("editTodo", new { key = item.Key, note = text }), item.Note);
+            WatchEdit(note, item.NoteKey ?? item.Key);
             notes[item.Key] = note;
             panel.Children.Add(note);
         }
@@ -232,30 +242,77 @@ public sealed partial class TodoPage : UserControl
                     PlaceholderText = Tr.T("todo-files-placeholder"),
                 };
                 AutomationProperties.SetName(files, Tr.T("todo-files-name", ("item", Label(item))));
-                Debounced(files, text => shell.Ask("todoFiles", new { key = item.Key, files = text }), scope.Files, onlyOnBlur: true);
+                WatchEdit(files, item.Key, files: true);
                 return files;
             }));
         }
         return Kit.Card(panel);
     }
 
-    /// <summary>Saves shortly after typing stops and when the box loses focus, so nothing typed is lost.</summary>
-    void Debounced(TextBox box, Func<string, Task<bool>> save, string saved, bool onlyOnBlur = false)
+    // Keep unsaved values independent of card lifetimes. A rebuild (for
+    // example, a move) can happen before the host acknowledges the last edit.
+    void WatchEdit(TextBox box, string key, bool files = false)
     {
-        var last = saved;
-        async void Save()
-        {
-            var text = Lines(box.Text);
-            if (text == last) return;
-            var before = last;
-            last = text;
-            if (!await save(text)) last = before;
-        }
+        var field = (key, files);
+        if (pending.TryGetValue(field, out var value)) box.Text = value;
+        void Save() { if (pending.ContainsKey(field)) _ = SaveEditsAsync(); }
         var timer = new DispatcherQueueTimerWrapper(DispatcherQueue, TimeSpan.FromMilliseconds(500), Save);
-        if (!onlyOnBlur) box.TextChanged += (_, _) => { if (box.FocusState != FocusState.Unfocused) timer.Restart(); else last = Lines(box.Text); };
+        var previous = Lines(box.Text);
+        box.TextChanging += (_, _) =>
+        {
+            var before = previous;
+            previous = Lines(box.Text);
+            if (syncingNote) return;
+            // A committed edit (e.g. from accessibility input) can arrive
+            // after the old card unloaded. Forward it to the same order only
+            // while the replacement editor still has the original text.
+            if (!box.IsLoaded)
+            {
+                var row = shell.Host.Get<TodoState>("todos")?.Items.FirstOrDefault(item =>
+                    files ? item.Key == key : item.Editable && (item.NoteKey ?? item.Key) == key);
+                if (row == null) return;
+                if (!files && notes.TryGetValue(row.Key, out var current) && current != box)
+                {
+                    if (Lines(current.Text) == before) current.Text = box.Text;
+                    return;
+                }
+            }
+            pending[field] = previous;
+            if (!files) timer.Restart();
+        };
         box.LosingFocus += (_, _) => { timer.Stop(); Save(); };
-        box.Unloaded += (_, _) => { if (box.FocusState != FocusState.Unfocused) Save(); };
+        box.Unloaded += (_, _) => { timer.Stop(); Save(); };
     }
+
+    public void DiscardEdits() => pending.Clear();
+
+    public Task<bool> SaveEditsAsync()
+    {
+        if (writing is { IsCompleted: false }) return writing;
+        return writing = FlushEditsAsync();
+    }
+
+    async Task<bool> FlushEditsAsync()
+    {
+        while (pending.Count != 0)
+        {
+            if (!shell.Host.Connected) return false;
+            var updates = pending.ToArray();
+            foreach (var ((key, files), text) in updates)
+            {
+                if (files ? !await shell.Ask("todoFiles", new { key, files = text })
+                          : !await shell.Ask("editTodo", new { key, note = text })) return false;
+            }
+            if (!await shell.Ask("savePreferences")) return false;
+            // An acknowledgement for an earlier value cannot clear a later edit.
+            foreach (var (field, text) in updates)
+                if (pending.GetValueOrDefault(field) == text) pending.Remove(field);
+        }
+        return true;
+    }
+
+    async Task<bool> PrepareAsync() =>
+        await SaveEditsAsync() && await shell.Ask("prepareReview", new { proposal = (int?)null, revision = shell.Host.Get<TodoState>("todos")?.Revision });
 
     void ShowSide(TodoState todos)
     {
@@ -281,7 +338,7 @@ public sealed partial class TodoPage : UserControl
             panel.Children.Add(Kit.Column(4, Kit.Role(part.Role), Kit.Hint(string.Join(Tr.T("list-sep"), part.Steps))));
         if (todos.Unowned.Count > 0)
             panel.Children.Add(Kit.Column(4, Kit.Pill("warn", Tr.T("todo-no-role")), Kit.Hint(string.Join(Tr.T("list-sep"), todos.Unowned))));
-        var start = Kit.Primary("\uE9D5", Tr.T("todo-review"), () => shell.Ask("prepareReview", new { proposal = (int?)null }));
+        var start = Kit.Primary("\uE9D5", Tr.T("todo-review"), () => PrepareAsync());
         start.HorizontalAlignment = HorizontalAlignment.Stretch;
         start.IsEnabled = todos.Selected > 0 && !todos.Preparing;
         panel.Children.Add(start);
@@ -306,29 +363,37 @@ public sealed partial class TodoPage : UserControl
 
     async Task CopyAsync(bool team = false)
     {
-        var items = shell.Host.Get<TodoState>("todos")?.Items.Where(x => x.Checked).ToList();
+        if (!await SaveEditsAsync()) return;
+        var shown = shell.Host.Get<TodoState>("todos");
+        var items = shown?.Items.Where(x => x.Checked).ToList();
         if (shell.Data is not { } data || items is not { Count: > 0 }) { shell.ShowMessage(Tr.T("todo-pick-first"), error: true); return; }
-        // Plan items have no map note of their own, so the host writes the whole list as plain lines.
+        if (items.FirstOrDefault(x => x.TargetProblem != null)?.TargetProblem is { } problem)
+        {
+            shell.ShowMessage(problem, error: true);
+            return;
+        }
+        // Validate before either the host text or the map's richer order
+        // leaves this project. The team dialog carries the same selection.
+        var revision = shown?.Revision;
+        string plain;
+        try { plain = (await shell.Host.CallAsync("copyTodos", new { revision })).GetString() ?? ""; }
+        catch (HostClient.HostError e) { shell.ShowMessage(e.Message, error: true); return; }
+        if (data != shell.Data || revision != shell.Host.Get<TodoState>("todos")?.Revision) return;
         if (items.Any(x => x.Work != null))
         {
-            try
-            {
-                var ids = items.SelectMany(x => x.Targets.Count > 0 ? x.Targets : x.Step is { } s ? [s] : new List<string>());
-                var order = (await shell.Host.CallAsync("copyTodos")).GetString() ?? "";
-                if (team) { await SendTeam(order); return; }
-                shell.CopyOrder(order, ids, Tr.T("todo-order-label", ("count", items.Count)), Tr.T("todo-copied", ("count", items.Count)));
-            }
-            catch (HostClient.HostError e) { shell.ShowMessage(e.Message, error: true); }
+            var ids = items.SelectMany(x => x.Targets.Count > 0 ? x.Targets : x.Step is { } s ? [s] : new List<string>());
+            if (team) { await SendTeam(plain, revision); return; }
+            shell.CopyOrder(plain, ids, Tr.T("todo-order-label", ("count", items.Count)), Tr.T("todo-copied", ("count", items.Count)));
             return;
         }
         var baskets = items.Select(x => x.Basket ?? new Basket { Ids = x.Targets.Count > 0 ? x.Targets : [x.Step], Note = x.Note }).ToList();
-        if (team) { await SendTeam(data.BasketText(baskets)); return; }
+        if (team) { await SendTeam(data.BasketText(baskets), revision); return; }
         shell.CopyOrder(data.BasketText(baskets), baskets.SelectMany(b => b.Ids), Tr.T("todo-order-label", ("count", items.Count)), Tr.T("todo-copied-paste", ("count", items.Count)));
     }
 
     bool confirmingTeam;
 
-    async Task SendTeam(string order)
+    async Task SendTeam(string order, string? revision)
     {
         if (confirmingTeam) return;
         confirmingTeam = true;
@@ -370,7 +435,7 @@ public sealed partial class TodoPage : UserControl
                 shell.ShowMessage(TeamPage.T("send-changed"), true);
                 return;
             }
-            if (await shell.Ask("teamRunTodos", new { order, expectedConfig = config })) shell.OpenTeamRuns();
+            if (await shell.Ask("teamRunTodos", new { order, revision, expectedConfig = config })) shell.OpenTeamRuns();
         }
         catch (HostClient.HostError e)
         {
@@ -386,7 +451,10 @@ public sealed partial class TodoPage : UserControl
 
     async Task RemoveAsync(TodoItem item)
     {
-        // A written note or an approved change cannot be got back by selecting the step again.
+        // The card intentionally outlives edits to its note. Confirm removal
+        // against the latest value, including one typed just before the click.
+        if (!await SaveEditsAsync() || shell.Host.Get<TodoState>("todos")?.Items.FirstOrDefault(t => t.Key == item.Key) is not { } current) return;
+        item = current;
         if ((item.Note.Trim().Length > 0 || item.Work != null) &&
             !await shell.Confirm(Tr.T("todo-remove-ask", ("item", Label(item))), Tr.T("todo-remove-said"), Tr.T("todo-remove-do"))) return;
         await shell.Ask("removeTodo", new { key = item.Key });
@@ -394,6 +462,7 @@ public sealed partial class TodoPage : UserControl
 
     async Task ClearAsync()
     {
+        if (!await SaveEditsAsync()) return;
         var keys = shell.Host.Get<TodoState>("todos")?.Items.Select(x => x.Key).ToList() ?? [];
         if (keys.Count == 0 || !await shell.Confirm(Tr.T("todo-clear-ask"), Tr.T("todo-clear-said", ("count", keys.Count)), Tr.T("todo-clear"))) return;
         // Last first: repeated entries are numbered, so removing from the end never renames one still to go.

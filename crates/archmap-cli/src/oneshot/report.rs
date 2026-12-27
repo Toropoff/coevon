@@ -9,7 +9,7 @@ use archmap_infra::{
     facts::{Function, Index},
     git, guide,
     i18n::say,
-    map_code::{in_map, in_repo, root_of},
+    map_code::root_of,
     Workspace,
 };
 use serde_json::{json, Value};
@@ -41,9 +41,9 @@ pub struct Request {
     #[arg(long, value_name = "FILE")]
     pub allow: Vec<PathBuf>,
     /// Your own test command, run in the project's folder, such as --test "npm test"
-    #[arg(long, value_name = "COMMAND")]
+    #[arg(long, value_name = "COMMAND", value_parser = crate::test_command)]
     pub test: Option<String>,
-    /// End with an error when a file outside the allowed ones was changed or the test failed
+    /// End with an error on a failed test, an out-of-scope edit or a change with a stale saved limit
     #[arg(long)]
     pub strict: bool,
     /// Report on just the changed files listed on standard input, as JSON: what one tool did.
@@ -61,12 +61,14 @@ pub struct Change {
     lines: Ranges,
     /// Every changed file, relative to the repository: `new`, `deleted` or `changed`.
     files: BTreeMap<String, &'static str>,
+    mode_changes: BTreeSet<String>,
+    split_index: BTreeSet<String>,
     allowed: Vec<String>,
-    test: Option<Value>,
+    test: Option<String>,
 }
 
 impl Change {
-    /// Reads the change, then runs the test, whose own files are not part of it.
+    /// Read the change before running the test, whose own files are not part of it.
     pub fn read(request: &Request, ws: &Workspace) -> Result<Self, String> {
         if !ws.repo.join(".git").exists() {
             return Err(say("report-no-git", &[]));
@@ -91,47 +93,47 @@ impl Change {
         })?;
         let base = String::from_utf8_lossy(&base).trim().to_owned();
         let root = root_of(ws);
-        let inside = |file: &str| root.is_empty() || in_map(&root, file) != file;
-        let mut files = BTreeMap::new();
-        let names = git::run(
-            &ws.repo,
-            &[
-                "--no-optional-locks",
-                "diff",
-                "--name-status",
-                "--no-renames",
-                "--no-ext-diff",
-                "-z",
-                &base,
-                "--",
-            ],
-        )?;
-        let mut names = names
-            .split(|&b| b == 0)
-            .filter_map(|p| std::str::from_utf8(p).ok());
-        while let (Some(state), Some(file)) = (names.next(), names.next()) {
-            let state = match state {
-                "A" => "new",
-                "D" => "deleted",
-                _ => "changed",
-            };
-            files.insert(file.to_owned(), state);
-        }
-        // Lines not committed yet and new files in full, on top of what was committed since.
-        let mut lines = changes::uncommitted(&ws.repo);
-        for file in lines.keys() {
-            files.entry(file.clone()).or_insert("new");
-        }
-        if request.since.is_some() {
-            lines.extend(changes::diff(&ws.repo, &base));
-        }
+        let inside = |file: &str| git_relative(&root, file).is_some();
+        let changes::ChangeSet {
+            mut files,
+            mut lines,
+            mut mode_changes,
+            mut split_index,
+        } = changes::working_since(&ws.repo, &base)?;
         files.retain(|file, _| inside(file));
         if request.listed {
             let listed: BTreeSet<String> =
                 serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
             files.retain(|file, _| listed.contains(file));
+            // Only Stop supplies a list. If an open edit reversed a recent
+            // commit, its hunks exist against HEAD but not the previous Stop.
+            // Manual --since reports always keep their single requested base.
+            let missing = |file: &str| inside(file) && !files.contains_key(file);
+            if listed.iter().any(|f| missing(f)) {
+                let head = git::text(&ws.repo, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+                if head != base {
+                    let mut open = changes::working_since(&ws.repo, &head)?;
+                    for (file, state) in open.files {
+                        if listed.contains(&file) && inside(&file) && !files.contains_key(&file) {
+                            if open.mode_changes.contains(&file) {
+                                mode_changes.insert(file.clone());
+                            }
+                            if open.split_index.contains(&file) {
+                                split_index.insert(file.clone());
+                            }
+                            lines.insert(
+                                file.clone(),
+                                open.lines.remove(&file).ok_or("missing file ranges")?,
+                            );
+                            files.insert(file, state);
+                        }
+                    }
+                }
+            }
         }
         lines.retain(|file, _| files.contains_key(file));
+        mode_changes.retain(|file| files.contains_key(file));
+        split_index.retain(|file| files.contains_key(file));
         let allowed = request
             .allow
             .iter()
@@ -143,27 +145,48 @@ impl Change {
                 Some(name) if !base.starts_with(name.as_str()) => name.clone(),
                 _ => base.chars().take(9).collect(),
             },
-            since: git::text(&ws.repo, &["show", "-s", "--format=%ct", &base])
-                .ok()
-                .and_then(|t| t.trim().parse().ok())
-                .unwrap_or_default(),
-            lines,
-            files,
-            allowed,
+            since: git::text(
+                &ws.repo,
+                &[
+                    "show",
+                    "-s",
+                    "--no-notes",
+                    "--no-show-signature",
+                    "--format=%ct",
+                    &base,
+                    "--",
+                ],
+            )
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or_default(),
             test: request
                 .test
-                .as_deref()
-                .map(|test| run(test, ws))
-                .transpose()?,
+                .as_ref()
+                .filter(|_| !request.listed || !files.is_empty())
+                .cloned(),
+            lines,
+            files,
+            mode_changes,
+            split_index,
+            allowed,
         })
+    }
+
+    pub(super) fn has_test(&self) -> bool {
+        self.test.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
+    pub fn has_blocked(&self, view: &crate::quick::View) -> bool {
+        crate::blocked::has_pending(view, self.since)
+    }
+
     /// The edits the guard refused since the commit compared with, with the files as the map names them.
-    pub fn blocked(&self, view: &crate::quick::View) -> Option<Value> {
+    fn blocked(&self, view: &crate::quick::View) -> Option<Value> {
         let mut blocked = crate::blocked::found(view, self.since).ok()??;
         let root = root_of(view.ws);
         for key in ["connected", "other"] {
@@ -179,8 +202,25 @@ impl Change {
     }
 }
 
-/// An allowed path as Git writes it: inside the project, no `..`.
+/// Git paths already use slashes. Never rewrite a literal backslash,
+/// leading space, or trailing space as part of checking the scope.
+fn git_relative<'a>(root: &str, file: &'a str) -> Option<&'a str> {
+    if root.is_empty() {
+        Some(file)
+    } else {
+        file.strip_prefix(root)?.strip_prefix('/')
+    }
+}
+
+fn in_map<'a>(root: &str, file: &'a str) -> &'a str {
+    git_relative(root, file).unwrap_or(file)
+}
+
+/// An allowed path as Git writes it: inside the project, no parent components.
 fn allowed(path: &Path, root: &str) -> Result<String, String> {
+    if path.as_os_str().is_empty() || path.to_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err(say("report-allow-outside", &[("path", &path.display())]));
+    }
     let parts = path
         .components()
         .filter(|c| *c != Component::CurDir)
@@ -190,9 +230,14 @@ fn allowed(path: &Path, root: &str) -> Result<String, String> {
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| say("report-allow-outside", &[("path", &path.display())]))?;
-    Ok(in_repo(root, &parts.join("/"))
-        .trim_end_matches('/')
-        .to_owned())
+    let relative = parts.join("/");
+    Ok(if root.is_empty() {
+        relative
+    } else if relative.is_empty() {
+        root.to_owned()
+    } else {
+        format!("{root}/{relative}")
+    })
 }
 
 /// Runs the person's own test command as their terminal would. What it prints goes to standard error.
@@ -254,7 +299,20 @@ fn scope(change: &Change, view: &crate::quick::View) -> Value {
     match crate::guard::Selection::load(view) {
         Ok(Some(selection)) => judge(&|file| {
             // An agent that rewrites its own rules is worth knowing about, so only what setup left is taken as known.
-            selection.covers(file, || std::fs::read(view.ws.repo.join(file)).ok())
+            selection.covers(file, || {
+                let path = view.ws.repo.join(file);
+                if change.mode_changes.contains(file)
+                    || change.split_index.contains(file)
+                    || (change.files[file] == "new"
+                        && std::fs::symlink_metadata(&path).is_ok_and(|m| git::executable(&m)))
+                {
+                    return None;
+                }
+                crate::setup::read_managed(&path)
+                    .ok()
+                    .flatten()
+                    .map(String::into_bytes)
+            })
         }),
         Ok(None) => json!({"state": "none"}),
         Err(_) => json!({"state": "stale"}),
@@ -268,6 +326,7 @@ pub fn write(
     project: &str,
     index: Option<&Index>,
     below: &Below,
+    requested: &Workspace,
 ) -> Result<Value, String> {
     let (doc, code) = (view.doc, view.ws);
     let root = root_of(code);
@@ -275,14 +334,18 @@ pub fn write(
     let mut files = Vec::new();
     let mut steps = BTreeSet::new();
     for (file, state) in &change.files {
-        let mut functions: Vec<Function> = Vec::new();
-        for &(from, to) in change.lines.get(file).into_iter().flatten() {
-            for f in below.functions(file, from, to) {
-                if !functions.iter().any(|g| g.key == f.key && g.line == f.line) {
-                    functions.push(f);
-                }
-            }
-        }
+        let ranges = &change.lines[file];
+        let all = match index {
+            Some(index) if ranges != &[changes::FILE_ONLY] => index.functions_in(file)?,
+            _ => Vec::new(),
+        };
+        let mut seen = BTreeSet::new();
+        let functions: Vec<_> = changes::innermost(&all, ranges)
+            .0
+            .into_iter()
+            .filter(|f| seen.insert((&f.key, f.line)))
+            .cloned()
+            .collect();
         let mut on: Vec<String> = Vec::new();
         for step in functions
             .iter()
@@ -311,8 +374,7 @@ pub fn write(
         Some(index) => affected(&touched, index, below, &root)?,
         None => Vec::new(),
     };
-    let scope = scope(change, view);
-    let mut scope = scope;
+    let mut scope = scope(change, view);
     if let Some(out) = scope["out"].as_array_mut() {
         for file in out {
             *file = in_map(&root, file.as_str().unwrap_or_default()).into();
@@ -322,21 +384,45 @@ pub fn write(
     let mut routes = routes(change, &touched, view)?;
     routes.sort_by_key(|r| (r.len(), r.clone()));
     routes.dedup();
-    let failed = change.test.as_ref().is_some_and(|t| t["passed"] != true);
-    let verdict = if failed || scope["state"] == "out" {
-        "stop"
-    } else if scope["state"] == "in" && change.test.is_some() {
-        "ok"
+    let blocked = change.blocked(view);
+    // Attribute the changed lines, links and scope to the bytes that were
+    // present before a command can reformat, restore or reorder the files.
+    // The requested folder can differ from the root named by the map.
+    let test = if let Some(command) = &change.test {
+        if let Some(index) = index {
+            index.ensure_fresh()?;
+        }
+        Some(run(command, requested)?)
     } else {
-        "look"
+        None
     };
+    let failed = test.as_ref().is_some_and(|t| t["passed"] != true);
+    let verdict =
+        if failed || scope["state"] == "out" || (!change.is_empty() && scope["state"] == "stale") {
+            "stop"
+        } else if !change.is_empty()
+            && scope["state"] == "in"
+            && test.is_some()
+            && change.split_index.is_empty()
+        {
+            "ok"
+        } else {
+            "look"
+        };
     let mut report = json!({
         "verdict": verdict, "base": change.base, "count": change.files.len(), "steps": steps,
         "files": files.into_iter().take(FILES).collect::<Vec<_>>(),
-        "affected": affected, "read": index.is_some(), "scope": scope, "test": change.test,
+        "affected": affected, "read": index.is_some(), "scope": scope, "test": test,
         "routes": routes.into_iter().take(12).collect::<Vec<_>>(),
-        "blocked": change.blocked(view),
+        "blocked": blocked,
     });
+    if !change.split_index.is_empty() {
+        report["splitIndex"] = json!(change
+            .split_index
+            .iter()
+            .map(|f| in_map(&root, f))
+            .collect::<Vec<_>>());
+    }
     report["brief"] = told(&report, project, doc).into();
     Ok(report)
 }
@@ -452,9 +538,9 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
         ),
         &[],
     ));
-    let mut section = |id: &str, rows: Vec<String>| {
+    let mut section = |id: &str, rows: Vec<String>, total: usize| {
         lines.push(format!("\n{}", say(id, &[])));
-        let more = rows.len().saturating_sub(SAID);
+        let more = total.max(rows.len()).saturating_sub(SAID);
         lines.extend(rows.into_iter().take(SAID).map(|r| format!("  {r}")));
         if more > 0 {
             lines.push(format!(
@@ -486,7 +572,11 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
     if rows.is_empty() {
         rows.push(say("viewer-report-no-change", &[]));
     }
-    section("viewer-report-what", rows);
+    section(
+        "viewer-report-what",
+        rows,
+        report["count"].as_u64().unwrap_or_default() as usize,
+    );
     let out = list(&report["scope"]["out"]);
     let state = text(&report["scope"]["state"]);
     let count: &dyn std::fmt::Display = if state == "out" {
@@ -502,11 +592,19 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
     if report["scope"]["setup"] == true {
         scope.insert(1, say("viewer-report-scope-setup", &[]));
     }
-    section("viewer-report-scope", scope);
-    for (title, rows) in crate::blocked::told(&report["blocked"]) {
-        section(title, rows);
+    section("viewer-report-scope", scope, 0);
+    let split = list(&report["splitIndex"]);
+    if !split.is_empty() {
+        section(
+            "viewer-report-split-index",
+            split.iter().map(text).collect(),
+            split.len(),
+        );
     }
-    section("viewer-report-test", vec![tested(&report["test"])]);
+    for (title, rows, count) in crate::blocked::told(&report["blocked"], SAID) {
+        section(title, rows, count);
+    }
+    section("viewer-report-test", vec![tested(&report["test"])], 0);
     let affected: Vec<_> = list(&report["affected"])
         .iter()
         .map(|f| {
@@ -532,6 +630,7 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
             (true, true) => vec![say("viewer-report-affects-none", &[])],
             _ => affected,
         },
+        0,
     );
     let mut tries: Vec<String> = list(&report["routes"]).iter().map(text).collect();
     if tries.is_empty() {
@@ -539,7 +638,7 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
     } else {
         tries.insert(0, say("viewer-report-try-routes", &[]));
     }
-    section("viewer-report-try", tries);
+    section("viewer-report-try", tries, 0);
     lines.push(format!("\n{}", say("viewer-report-static", &[])));
     lines.join("\n")
 }
@@ -576,6 +675,35 @@ pub fn refused(report: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_allow_argument_cannot_silently_mean_the_whole_project() {
+        for blank in ["", " ", "  "] {
+            assert!(allowed(Path::new(blank), "").is_err(), "{blank:?}");
+            assert!(allowed(Path::new(blank), "nested").is_err(), "{blank:?}");
+        }
+        assert_eq!(allowed(Path::new("."), "").unwrap(), "");
+        assert_eq!(allowed(Path::new("."), "nested").unwrap(), "nested");
+    }
+
+    #[test]
+    fn allow_entries_preserve_the_literal_name_in_git() {
+        assert_eq!(allowed(Path::new(" lead.py"), "").unwrap(), " lead.py");
+        assert_eq!(
+            allowed(Path::new(" lead.py"), "pkg").unwrap(),
+            "pkg/ lead.py"
+        );
+        #[cfg(unix)]
+        assert_eq!(allowed(Path::new(r"a\b.py"), "").unwrap(), r"a\b.py");
+    }
+
+    #[test]
+    fn git_names_are_filtered_by_exact_directory_boundaries() {
+        assert_eq!(git_relative("src", "src/a.py"), Some("a.py"));
+        assert_eq!(git_relative("src", "src2/a.py"), None);
+        assert_eq!(git_relative("src", r"src\file.py"), None);
+        assert_eq!(in_map("src", r"src/a\b.py"), r"a\b.py");
+    }
 
     #[test]
     fn an_allowed_path_is_inside_the_project() {

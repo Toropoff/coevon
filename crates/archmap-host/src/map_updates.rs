@@ -17,8 +17,8 @@ use std::{
 
 #[derive(Default)]
 pub struct Updates {
-    /// The map this update belongs to; another map starts over.
-    map: PathBuf,
+    /// The map and repository binding this update belongs to.
+    binding: PathBuf,
     /// The update file as last read, by its content.
     seen: Option<String>,
     proposed: Option<Value>,
@@ -46,27 +46,42 @@ fn problems(map: &Value, p: &Project) -> Result<BTreeSet<String>, String> {
 }
 
 impl Updates {
+    pub fn poll_if_needed(&mut self, project: Option<&Project>, changed: bool) {
+        if changed
+            || project.is_none_or(|p| {
+                p.key != self.binding || (self.seen.is_some() && p.revision != self.revision)
+            })
+        {
+            self.poll(project);
+        }
+    }
+
     /// Reads the update file again when its content changed, and works the items out again when the map changed.
     pub fn poll(&mut self, project: Option<&Project>) {
         let Some(p) = project else {
             *self = Self::default();
             return;
         };
-        if self.map != p.path {
+        if self.binding != p.key {
             *self = Self {
-                map: p.path.clone(),
+                binding: p.key.clone(),
                 ..Self::default()
             };
         }
         let path = map_update::proposal_path(&p.path);
-        let Ok(raw) = fs::read(&path) else {
-            if self.seen.is_some() {
-                *self = Self {
-                    map: p.path.clone(),
-                    ..Self::default()
-                };
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                // A writer holding the file is not a deletion. Forgetting
+                // left/refused here would resurrect prior decisions.
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    *self = Self {
+                        binding: p.key.clone(),
+                        ..Self::default()
+                    };
+                }
+                return;
             }
-            return;
         };
         let digest = format!("{:x}", Sha256::digest(&raw));
         if self.seen.as_ref() != Some(&digest) {
@@ -81,14 +96,73 @@ impl Updates {
             };
         }
         if self.revision != p.revision {
-            self.revision = p.revision.clone();
-            self.items = match (&self.proposed, fs::read(&p.path)) {
-                (Some(proposed), Ok(raw)) => serde_json::from_slice(&raw)
-                    .map(|current| map_update::items(&current, proposed))
-                    .unwrap_or_default(),
-                _ => Vec::new(),
+            // An external edit can reuse a key for a different item. Only carry
+            // decisions across the revisions written by take() itself.
+            self.left.clear();
+            self.refused.clear();
+            self.acted = false;
+            let Ok(raw) = fs::read(&p.path) else { return };
+            if map_edit::revision(&p.path, &raw).as_ref() != Ok(&p.revision) {
+                return;
+            }
+            let Ok(current) = serde_json::from_slice(&raw) else {
+                return;
             };
+            self.items = self
+                .proposed
+                .as_ref()
+                .map(|v| map_update::items(&current, v))
+                .unwrap_or_default();
+            self.revision = p.revision.clone();
         }
+    }
+
+    /// An old dialog may still name an item present in a newer review.
+    fn token(&self) -> String {
+        let state = json!([
+            self.binding.to_string_lossy(),
+            self.revision,
+            self.seen,
+            self.left
+        ]);
+        format!("{:x}", Sha256::digest(state.to_string()))
+    }
+
+    fn check_files(&self, p: &Project) -> Result<(), String> {
+        let changed = || say("map-updates-changed", &[]);
+        if self.binding != p.key || self.revision != p.revision {
+            return Err(changed());
+        }
+        let raw = fs::read(&p.path).map_err(|_| changed())?;
+        if map_edit::revision(&p.path, &raw)? != self.revision {
+            return Err(changed());
+        }
+        self.check_proposal(p)
+    }
+
+    fn check_proposal(&self, p: &Project) -> Result<(), String> {
+        let raw = fs::read(map_update::proposal_path(&p.path))
+            .map_err(|_| say("map-updates-changed", &[]))?;
+        if self.seen.as_ref() != Some(&format!("{:x}", Sha256::digest(raw))) {
+            return Err(say("map-updates-changed", &[]));
+        }
+        Ok(())
+    }
+
+    fn check_action(
+        &self,
+        p: &Project,
+        keys: &[String],
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        if expected.is_some_and(|e| e != self.token())
+            || keys
+                .iter()
+                .any(|key| self.left.contains(key) || !self.items.iter().any(|i| &i.key == key))
+        {
+            return Err(say("map-updates-changed", &[]));
+        }
+        self.check_files(p)
     }
 
     pub fn view(&self) -> Value {
@@ -106,14 +180,20 @@ impl Updates {
                 })
             })
             .collect();
-        json!({"items": items, "problem": self.problem})
+        json!({"items": items, "problem": self.problem, "revision": self.token()})
     }
 
     /// Takes these items (with none named, all of them) into the map. Says which the check refused.
-    pub fn take(&mut self, p: &Project, keys: &[String]) -> Result<(), String> {
+    pub fn take(
+        &mut self,
+        p: &Project,
+        keys: &[String],
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        self.check_action(p, keys, expected)?;
         let proposed = self
             .proposed
-            .clone()
+            .as_ref()
             .ok_or(say("map-updates-no-map-update-waiting", &[]))?;
         let keys: Vec<String> = if keys.is_empty() {
             self.items
@@ -124,59 +204,87 @@ impl Updates {
         } else {
             keys.to_vec()
         };
-        // Tried again, an item says why only if it is refused again.
-        for key in &keys {
-            self.refused.remove(key);
+        // An empty selection means "all" to the map engine. Here it can
+        // also mean that everything has already been left out.
+        if keys.is_empty() {
+            return Ok(());
         }
         let mut refused = Vec::new();
-        map_edit::mutate(
+        let mut changes = BTreeMap::new();
+        let mut remaining = Vec::new();
+        let revision = map_edit::mutate(
             &p.path,
             Some(&p.repo),
             Some(&p.revision),
             |doc| {
                 let before = problems(doc, p)?;
+                if keys.iter().any(|k| k == "arrangement") {
+                    changes = map_update::key_changes(doc, proposed);
+                }
                 // Most updates go in whole: one check for all of it, since on a map with anchors each check reads the
                 // code again. Only when that adds a problem is each item checked alone, to say which one.
-                let mut whole = doc.clone();
-                if map_update::take_all(&mut whole, &proposed, &keys, &|_| Ok(())).is_empty()
+                if let Some(whole) = map_update::batch_candidate(doc, proposed, &keys)
                     && problems(&whole, p)?.is_subset(&before)
                 {
                     *doc = whole;
-                    return Ok(());
+                } else {
+                    let allowed = |next: &Value| -> Result<(), String> {
+                        let new: Vec<String> =
+                            problems(next, p)?.difference(&before).cloned().collect();
+                        match new.first() {
+                            None => Ok(()),
+                            Some(first) => Err(say(
+                                "map-updates-after-accepting-map-check",
+                                &[("first", &first)],
+                            )),
+                        }
+                    };
+                    refused = map_update::take_all(doc, proposed, &keys, &allowed);
                 }
-                let allowed = |next: &Value| -> Result<(), String> {
-                    let new: Vec<String> =
-                        problems(next, p)?.difference(&before).cloned().collect();
-                    match new.first() {
-                        None => Ok(()),
-                        Some(first) => Err(say(
-                            "map-updates-after-accepting-map-check",
-                            &[("first", &first)],
-                        )),
-                    }
-                };
-                refused = map_update::take_all(doc, &proposed, &keys, &allowed);
+                if doc != proposed {
+                    remaining = map_update::items(doc, proposed);
+                }
                 Ok(())
             },
-            |_| Ok(()),
+            |_| self.check_proposal(p),
         )?;
+        for key in &keys {
+            self.refused.remove(key);
+        }
+        if !changes.is_empty() && !refused.iter().any(|(k, _)| k == "arrangement") {
+            let remap = |k: String| changes.get(&k).cloned().unwrap_or(k);
+            self.left = std::mem::take(&mut self.left)
+                .into_iter()
+                .map(remap)
+                .collect();
+            self.refused = std::mem::take(&mut self.refused)
+                .into_iter()
+                .map(|(k, v)| (remap(k), v))
+                .collect();
+        }
         for (key, why) in refused {
             self.refused.insert(key, why);
         }
         self.acted = true;
-        // The map changed, so the items are worked out again on the next turn.
-        self.revision.clear();
+        self.items = remaining;
+        self.revision = revision;
         Ok(())
     }
 
     /// Leaves these items out (with none named, the whole update).
-    pub fn leave(&mut self, p: &Project, keys: &[String]) {
+    pub fn leave(
+        &mut self,
+        p: &Project,
+        keys: &[String],
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        self.check_action(p, keys, expected)?;
         if keys.is_empty() {
-            self.discard(p);
-            return;
+            return self.discard(p);
         }
         self.left.extend(keys.iter().cloned());
         self.acted = true;
+        Ok(())
     }
 
     /// Once the person has decided something and nothing is left to decide, the update file goes away. An update nobody
@@ -184,19 +292,23 @@ impl Updates {
     pub fn settle(&mut self, p: &Project) {
         if self.acted
             && self.proposed.is_some()
-            && !self.revision.is_empty()
+            && self.revision == p.revision
             && self.items.iter().all(|i| self.left.contains(&i.key))
+            && let Err(e) = self.discard(p)
         {
-            self.discard(p);
+            self.acted = false;
+            self.problem = Some(e);
         }
     }
 
-    fn discard(&mut self, p: &Project) {
-        let _ = fs::remove_file(map_update::proposal_path(&p.path));
+    fn discard(&mut self, p: &Project) -> Result<(), String> {
+        self.check_files(p)?;
+        fs::remove_file(map_update::proposal_path(&p.path)).map_err(|e| e.to_string())?;
         *self = Self {
-            map: p.path.clone(),
+            binding: p.key.clone(),
             ..Self::default()
         };
+        Ok(())
     }
 }
 
@@ -261,4 +373,157 @@ pub fn order(p: &Project) -> Result<String, String> {
         update = update.display(),
         repo = p.repo.display(),
     ) + &archmap_infra::i18n::reply_line())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (tempfile::TempDir, Project, PathBuf, Updates) {
+        let tmp = tempfile::tempdir().unwrap();
+        let map = tmp.path().join("docs/arch-map.json");
+        fs::create_dir_all(map.parent().unwrap()).unwrap();
+        fs::write(tmp.path().join("a.py"), "def a(): pass\ndef b(): pass\n").unwrap();
+        let mut doc = json!({"schema":2, "project":"test", "stages":[
+            {"id":"A","main":true,"name":"one","nodes":[{"id":"A1","title":"first","what":"first","code":["a.py:a"]}]},
+            {"id":"B","main":true,"name":"two","nodes":[{"id":"B1","title":"second","what":"second","code":["a.py:b"]}]}
+        ]});
+        fs::write(&map, doc.to_string()).unwrap();
+        let p = Project::open(&map).unwrap();
+        let path = map_update::proposal_path(&map);
+        doc["stages"][0]["name"] = json!("new one");
+        doc["stages"][1]["name"] = json!("new two");
+        fs::write(&path, doc.to_string()).unwrap();
+        let mut u = Updates::default();
+        u.poll(Some(&p));
+        assert_eq!(u.items.len(), 2, "{:?}", u.problem);
+        (tmp, p, path, u)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_busy_proposal_preserves_prior_decisions_but_cannot_authorize_an_action() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, p, path, mut u) = sample();
+        u.leave(&p, &["stage:A".into()], None).unwrap();
+        let view = u.view();
+        let token = u.token();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        u.poll(Some(&p));
+        assert!(u.leave(&p, &[], Some(&token)).is_err());
+        assert!(u.take(&p, &[], Some(&token)).is_err());
+        drop(held);
+        u.poll(Some(&p));
+        assert_eq!(u.view(), view);
+        fs::remove_file(path).unwrap();
+        u.poll(Some(&p));
+        assert!(u.view().is_null());
+    }
+
+    #[test]
+    fn an_unchanged_stamp_never_authorizes_a_replaced_proposal() {
+        let (_dir, p, path, mut u) = sample();
+        let first = u.token();
+        let original = fs::read(&p.path).unwrap();
+        let old = fs::read_to_string(&path).unwrap();
+        let new = old.replace("new one", "new six");
+        assert_ne!(old, new);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, &new).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        // A checkout notification alone must not reopen the proposal.
+        // Both user actions must still notice that the bytes changed.
+        u.poll_if_needed(Some(&p), false);
+        assert_eq!(u.token(), first);
+        assert!(u.take(&p, &[], Some(&first)).is_err());
+        assert!(u.leave(&p, &[], Some(&first)).is_err());
+        assert_eq!(fs::read(&p.path).unwrap(), original);
+        assert_eq!(fs::read_to_string(&path).unwrap(), new);
+        u.poll_if_needed(Some(&p), true);
+        assert_ne!(u.token(), first);
+        assert_eq!(u.proposed.unwrap()["stages"][0]["name"], "new six");
+    }
+
+    #[test]
+    fn old_decisions_cannot_cross_a_repoll_or_a_change_to_the_map() {
+        let (_dir, p, path, mut u) = sample();
+        let original = fs::read(&p.path).unwrap();
+        let token = u.token();
+        let mut revised = u.proposed.clone().unwrap();
+        revised["stages"][0]["name"] = json!("newer one");
+        fs::write(&path, revised.to_string()).unwrap();
+        u.poll(Some(&p));
+        assert!(u.take(&p, &["stage:A".into()], Some(&token)).is_err());
+        assert!(u.leave(&p, &[], Some(&token)).is_err());
+        assert_eq!(fs::read(&p.path).unwrap(), original);
+        let token = u.token();
+        u.leave(&p, &["stage:A".into()], Some(&token)).unwrap();
+        assert!(u.take(&p, &["stage:A".into()], None).is_err());
+        assert!(u.take(&p, &[], Some(&token)).is_err());
+        u.leave(&p, &["stage:B".into()], None).unwrap();
+        fs::write(&p.path, b"reading in progress").unwrap();
+        u.settle(&p);
+        assert_eq!(fs::read_to_string(&path).unwrap(), revised.to_string());
+    }
+
+    #[test]
+    fn a_replaced_proposal_is_not_removed_by_an_old_drop() {
+        let (_dir, p, path, mut u) = sample();
+        fs::write(&path, "a new update").unwrap();
+        assert!(u.leave(&p, &[], None).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).ok().as_deref(),
+            Some("a new update")
+        );
+    }
+
+    #[test]
+    fn a_replaced_proposal_cannot_be_taken_from_memory() {
+        let (_dir, p, path, mut u) = sample();
+        let original = fs::read(&p.path).unwrap();
+        fs::write(&path, "a new update").unwrap();
+        assert!(u.take(&p, &[], None).is_err());
+        assert_eq!(fs::read(&p.path).unwrap(), original);
+    }
+
+    #[test]
+    fn taking_the_empty_remainder_does_not_resurrect_dropped_items() {
+        let (_dir, p, _, mut u) = sample();
+        let original = fs::read(&p.path).unwrap();
+        u.leave(&p, &["stage:A".into(), "stage:B".into()], None)
+            .unwrap();
+        u.take(&p, &[], None).unwrap();
+        assert_eq!(fs::read(&p.path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_left_item_follows_its_stage_when_the_stage_ids_swap() {
+        let (_dir, p, path, mut u) = sample();
+        let mut doc = u.proposed.clone().unwrap();
+        doc["stages"].as_array_mut().unwrap().swap(0, 1);
+        for (i, id) in ["A", "B"].iter().enumerate() {
+            doc["stages"][i]["id"] = json!(id);
+            doc["stages"][i]["nodes"][0]["id"] = json!(format!("{id}1"));
+        }
+        fs::write(&path, doc.to_string()).unwrap();
+        u.poll(Some(&p));
+        u.leave(&p, &["stage:A".into()], None).unwrap();
+        u.take(&p, &["arrangement".into()], None).unwrap();
+        let reloaded = Project::open(&p.path).unwrap();
+        u.poll(Some(&reloaded));
+        assert_eq!(u.view()["items"][0]["key"], "stage:A");
+        u.take(&reloaded, &[], None).unwrap();
+        let taken: Value = serde_json::from_slice(&fs::read(&p.path).unwrap()).unwrap();
+        assert_eq!(taken["stages"][0]["name"], "new two");
+        assert_eq!(taken["stages"][1]["name"], "one");
+    }
 }

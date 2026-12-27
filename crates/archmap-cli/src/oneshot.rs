@@ -114,15 +114,21 @@ enum Plan {
     Repository(PathBuf),
     /// The map kept for the folder, used as it is: it may hold someone's work.
     Kept,
-    /// A first map drawn now; `backup` keeps the map that was there beside it first.
-    Draw { backup: bool },
+    Draw(Drawing),
+}
+
+/// The exact map observed when deciding to draw, before running any
+/// requested tests or code analysis. None means the name was free.
+#[derive(Debug, PartialEq, Eq)]
+struct Drawing {
+    expected: Option<String>,
+    backup: bool,
 }
 
 /// What the kept map at a place is.
 #[derive(Debug, PartialEq, Eq)]
 enum Kept {
-    Missing,
-    /// A first map this command drew that nobody has changed or worked on since, or a map with no steps: drawn again.
+    /// An unedited first drawing, or a bare placeholder with no saved work.
     Untouched,
     /// Anything else may hold a person's or an agent's work: kept.
     Worked,
@@ -149,7 +155,7 @@ pub enum Ask {
 enum Topic {
     Map,
     Trace(String),
-    Report(report::Change),
+    Report(Box<report::Change>),
 }
 
 /// Where functions and steps are below the map, when the code was read. Files are relative to the repository.
@@ -172,30 +178,16 @@ impl<'a> Below<'a> {
         }
     }
 
-    /// The innermost functions lines `from` to `to` of a file fall in.
-    fn functions(&self, file: &str, from: u64, to: u64) -> Vec<Function> {
-        let all = self
-            .index
-            .and_then(|index| index.functions_in(file).ok())
-            .unwrap_or_default();
-        let end = |f: &Function| f.end_line.max(f.line);
-        let hit: Vec<_> = all
-            .into_iter()
-            .filter(|f| f.line <= to && from <= end(f))
-            .collect();
-        hit.iter()
-            .filter(|f| {
-                !hit.iter().any(|g| {
-                    f.line <= g.line && end(g) <= end(f) && (g.line, end(g)) != (f.line, end(f))
-                })
-            })
-            .cloned()
-            .collect()
-    }
-
     fn function(&self, file: &str, line: u64) -> Option<Function> {
         // A decorator stands above the line its function begins at.
-        (0..4).find_map(|below| self.functions(file, line + below, line + below).pop())
+        let all = self.index?.functions_in(file).ok()?;
+        (0..4).find_map(|below| {
+            let at = line.checked_add(below)?;
+            archmap_infra::changes::innermost(&all, &[(at, at)])
+                .0
+                .pop()
+                .cloned()
+        })
     }
 
     fn steps(&self, f: &Function) -> Vec<String> {
@@ -301,17 +293,20 @@ fn open_on(
             .map_err(|e| e.to_string()),
         None => plan(ws, &place, flags.refresh),
     };
+    let plan = plan(&ws);
     let topic = match &ask {
         Ask::Map => Topic::Map,
         Ask::Trace(request) => Topic::Trace(trace::symptom(request.text.as_deref())?),
         Ask::Report(request) => {
             let change = report::Change::read(request, &ws)?;
             // A tool that was stopped every time changed nothing, and that is worth a report too.
-            let stopped = || match plan(&ws) {
-                Ok(Plan::Repository(map)) => blocked_only(&change, &map, &ws, &place),
+            let stopped = || match &plan {
+                Ok(Plan::Repository(map)) => {
+                    with_map(map, &ws, &place, |view| change.has_blocked(view)).unwrap_or(false)
+                }
                 _ => false,
             };
-            if change.is_empty() && (request.listed || !stopped()) {
+            if change.is_empty() && !change.has_test() && !stopped() {
                 if flags.json {
                     println!("{}", json!({"report": null}));
                 } else {
@@ -319,11 +314,11 @@ fn open_on(
                 }
                 return Ok(());
             }
-            Topic::Report(change)
+            Topic::Report(Box::new(change))
         }
     };
     let project = project_name(&ws.source);
-    let plan = plan(&ws)?;
+    let plan = plan?;
     let cancel = cancel::flag();
     // The reader is checked (its whole file hashed) while the page opens and the files are counted.
     let reader = Checking::start();
@@ -360,7 +355,7 @@ fn open_on(
             eprintln!("{}", say("oneshot-using-kept-map", &[]));
             work.existing(&place.map, true)
         }
-        Plan::Draw { backup } => work.draw(backup),
+        Plan::Draw(drawing) => work.draw(drawing),
     };
     drop(watcher);
     let shown = work.shown.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -428,14 +423,15 @@ fn open_on(
     }
 }
 
-/// Whether the guard refused something since the commit the change is compared with.
-fn blocked_only(change: &report::Change, map: &Path, ws: &Workspace, place: &Place) -> bool {
-    let Ok(bytes) = fs::read(map) else {
-        return false;
-    };
-    let Ok(doc) = serde_json::from_slice::<MapDocument>(&bytes) else {
-        return false;
-    };
+/// Read the saved guard and its records before a test can change the checkout.
+fn with_map<T>(
+    map: &Path,
+    ws: &Workspace,
+    place: &Place,
+    read: impl FnOnce(&super::quick::View) -> T,
+) -> Option<T> {
+    let bytes = fs::read(map).ok()?;
+    let doc = serde_json::from_slice::<MapDocument>(&bytes).ok()?;
     let view = super::quick::View {
         path: map,
         bytes: &bytes,
@@ -443,7 +439,7 @@ fn blocked_only(change: &report::Change, map: &Path, ws: &Workspace, place: &Pla
         doc: &doc,
         activity_root: place.activity.as_deref(),
     };
-    change.blocked(&view).is_some()
+    Some(read(&view))
 }
 
 impl Topic {
@@ -499,13 +495,13 @@ impl Work<'_> {
     }
 
     /// A first map drawn from the code, or an overview of the folders when the code can't be read in detail.
-    fn draw(&self, backup: bool) -> Result<Done, String> {
+    fn draw(&self, drawing: Drawing) -> Result<Done, String> {
         if self.too_large()? {
             let example = self.asked.display().to_string();
-            return self.overview(backup, Fallback::Large(example));
+            return self.overview(drawing, Fallback::Large(example));
         }
         if let Some(problem) = self.reader.failed() {
-            return self.overview(backup, Fallback::NoReader(problem));
+            return self.overview(drawing, Fallback::NoReader(problem));
         }
         let progress = |stage| (self.say)(stage);
         let reader = || self.reader.get();
@@ -522,10 +518,10 @@ impl Work<'_> {
             // The check of the reader, done while the files were listed, failed.
             Err(_) if self.reader.failed().is_some() => {
                 let problem = self.reader.failed().unwrap_or_default();
-                return self.overview(backup, Fallback::NoReader(problem));
+                return self.overview(drawing, Fallback::NoReader(problem));
             }
             Err(e) if first_map::is_nothing_to_draw(&e) => {
-                return self.overview(backup, Fallback::NoCode)
+                return self.overview(drawing, Fallback::NoCode)
             }
             Err(e) => return Err(plain(&e)),
         };
@@ -534,10 +530,10 @@ impl Work<'_> {
         } else {
             Kind::Draft
         };
-        self.finish(map, index, kind, backup)
+        self.finish(map, index, kind, drawing)
     }
 
-    fn overview(&self, backup: bool, why: Fallback) -> Result<Done, String> {
+    fn overview(&self, drawing: Drawing, why: Fallback) -> Result<Done, String> {
         let progress = |stage| (self.say)(stage);
         timings::mark("draft");
         let map = first_map::folder_overview(
@@ -559,7 +555,7 @@ impl Work<'_> {
             Fallback::NoCode => say("oneshot-no-code", &[]),
         };
         eprintln!("{hint}");
-        self.finish(map, None, Kind::Overview, backup)
+        self.finish(map, None, Kind::Overview, drawing)
     }
 
     /// Saves a map drawn now as the kept map (keeping the one that was there first, when asked), and writes its page.
@@ -568,27 +564,13 @@ impl Work<'_> {
         map: Value,
         index: Option<Index>,
         kind: Kind,
-        backup: bool,
+        drawing: Drawing,
     ) -> Result<Done, String> {
         timings::mark("write");
         let mut bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        if backup {
-            if let Some(kept) = keep_before_refresh(&self.place.map)? {
-                eprintln!(
-                    "{}",
-                    say("oneshot-kept-backup", &[("path", &kept.display())])
-                );
-            }
-        }
-        write_atomically(&self.place.map, &bytes)?;
-        mark_drawn(
-            &self.place.map,
-            &bytes,
-            &self.ws.repo,
-            self.place.activity.as_deref(),
-        );
         let doc = MapDocument::deserialize(&map).map_err(|e| e.to_string())?;
+        drawing.publish(self.ws, self.place, &bytes)?;
         let files = map["overview"]["files"]
             .as_u64()
             .or_else(|| map["draft"]["coverage"]["files"].as_u64())
@@ -833,6 +815,15 @@ impl Work<'_> {
                 (found, words)
             }
             Topic::Report(change) => {
+                // A test may itself change the source. If the page needs
+                // rebuilding without a stale drill, keep the exact pre-test
+                // report and never invoke the command a second time.
+                if change.has_test() {
+                    let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((report, _)) = &*shown {
+                        return Ok(Some(report.clone()));
+                    }
+                }
                 timings::mark("report");
                 let view = super::quick::View {
                     path,
@@ -841,7 +832,7 @@ impl Work<'_> {
                     doc,
                     activity_root: self.place.activity.as_deref(),
                 };
-                let report = report::write(change, &view, self.project, index, &below)?;
+                let report = report::write(change, &view, self.project, index, &below, self.ws)?;
                 let words = report["brief"].as_str().unwrap_or_default().to_owned();
                 (report, words)
             }
@@ -1037,68 +1028,130 @@ fn plan(ws: &Workspace, place: &Place, refresh: bool) -> Result<Plan, String> {
     if own.is_file() {
         return Ok(Plan::Repository(own));
     }
-    match kept_state(&place.map, &ws.repo, place.activity.as_deref()) {
-        Kept::Missing | Kept::Untouched => Ok(Plan::Draw { backup: false }),
-        Kept::Worked if refresh => Ok(Plan::Draw { backup: true }),
-        Kept::Worked => Ok(Plan::Kept),
-        Kept::Unreadable if refresh => Ok(Plan::Draw { backup: true }),
-        Kept::Unreadable => Err(say(
-            "oneshot-kept-unreadable",
-            &[("path", &place.map.display())],
-        )),
+    let unreadable = || say("oneshot-kept-unreadable", &[("path", &place.map.display())]);
+    let bytes = match fs::read(&place.map) {
+        Ok(bytes) => bytes,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&place.map)
+                    .is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Plan::Draw(Drawing {
+                expected: None,
+                backup: false,
+            }));
+        }
+        Err(_) => return Err(unreadable()),
+    };
+    let backup = match kept_state(&place.map, &ws.repo, place.activity.as_deref(), &bytes) {
+        Kept::Untouched => false,
+        Kept::Worked if !refresh => return Ok(Plan::Kept),
+        Kept::Unreadable if !refresh => return Err(unreadable()),
+        _ => true,
+    };
+    let expected = archmap_infra::map_edit::revision(&place.map, &bytes)?;
+    Ok(Plan::Draw(Drawing {
+        expected: Some(expected),
+        backup,
+    }))
+}
+
+impl Drawing {
+    fn publish(&self, ws: &Workspace, place: &Place, bytes: &[u8]) -> Result<(), String> {
+        use archmap_infra::map_edit;
+        let path = &place.map;
+        let changed = || say("map-edit-map-changed-while-editing", &[]);
+        let check_repo = || {
+            if archmap_infra::activity::resolved(path)? != *path
+                || inside(path, &ws.repo)
+                || !fs::symlink_metadata(ws.source.join("docs/arch-map.json"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        check_repo()?;
+        // Record the old journal and proposal before publication. Anything
+        // that arrives just after the replacement is work on the new map.
+        let mark = drawing_mark(path, bytes, &ws.repo, place.activity.as_deref());
+        if let Some(expected) = &self.expected {
+            map_edit::replace_snapshot_checked(path, expected, bytes, |previous| {
+                check_repo()?;
+                if self.backup {
+                    let kept = keep_before_refresh(path, previous)?;
+                    eprintln!(
+                        "{}",
+                        say("oneshot-kept-backup", &[("path", &kept.display())])
+                    );
+                } else if kept_state(path, &ws.repo, place.activity.as_deref(), previous)
+                    != Kept::Untouched
+                {
+                    return Err(changed());
+                }
+                Ok(())
+            })?;
+        } else {
+            let file = staged_file(path, bytes)?;
+            check_repo()?;
+            file.persist_noclobber(path).map_err(|_| changed())?;
+        }
+        let _ = write_atomically(&mark_path(path), mark.to_string().as_bytes());
+        Ok(())
     }
 }
 
-/// Whether the map at `map` may be drawn over. A first map this command drew is marked (the digest of what it wrote,
-/// beside it); one that is still exactly that, with no agent's report or update about it since, is a draft nobody has
-/// touched. A map with no steps is drawn over too, as the window does. Any other map may hold what a person or an
-/// agent added (records, reviews, an agent's update taken in, anchors) and is kept: the window opens a kept map with
-/// steps as it is. `activity`: the folder of the activity journals (`None`: the usual one).
-fn kept_state(map: &Path, repo: &Path, activity: Option<&Path>) -> Kept {
-    let bytes = match fs::read(map) {
-        Ok(bytes) => bytes,
-        Err(_) if fs::symlink_metadata(map).is_err() => return Kept::Missing,
-        Err(_) => return Kept::Unreadable,
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+/// Only an original drawing or a bare placeholder may be regenerated
+/// automatically. An empty stage list alone says nothing about other work.
+fn kept_state(map: &Path, repo: &Path, activity: Option<&Path>, bytes: &[u8]) -> Kept {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Kept::Unreadable;
     };
-    let has_steps = value["stages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|s| s["nodes"].as_array().is_some_and(|n| !n.is_empty()));
-    if !has_steps {
-        return Kept::Untouched;
+    if MapDocument::deserialize(&value).is_err() {
+        return Kept::Unreadable;
     }
-    match drawn_mark(map) {
-        Some(mark)
-            if mark.digest == evidence::digest(&bytes)
-                && !worked_on_beside(map, repo, activity, &mark) =>
-        {
-            Kept::Untouched
-        }
-        _ => Kept::Worked,
+    let mark = drawn_mark(map);
+    let bare = value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(k, v)| match k.as_str() {
+            "schema" | "project" | "root" | "repo" => true,
+            "stages" | "history" | "modules" => {
+                v.is_null() || v.as_array().is_some_and(Vec::is_empty)
+            }
+            _ => false,
+        })
+    });
+    let base = match &mark {
+        Some(mark) if mark.digest == evidence::digest(bytes) => Some(mark),
+        None if bare => None,
+        _ => return Kept::Worked,
+    };
+    if worked_on_beside(map, repo, activity, base) {
+        Kept::Worked
+    } else {
+        Kept::Untouched
     }
 }
 
 /// What agents leave about a map outside it, since it was drawn: an update handed in beside it, or reports in its
 /// activity journal (claims, progress, questions, proposals, evidence) that name its steps. What was there when it was
 /// drawn is about the map before it.
-fn worked_on_beside(map: &Path, repo: &Path, activity: Option<&Path>, mark: &Mark) -> bool {
+fn worked_on_beside(map: &Path, repo: &Path, activity: Option<&Path>, mark: Option<&Mark>) -> bool {
     let update = map_update::proposal_path(map);
-    if update.exists() {
+    if !fs::symlink_metadata(&update).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         let handed_in = fs::read(&update).ok().map(|b| evidence::digest(&b));
-        if handed_in.is_none() || handed_in != mark.update {
+        if handed_in.is_none() || handed_in.as_ref() != mark.and_then(|m| m.update.as_ref()) {
             return true;
         }
     }
-    match Journal::open(map, repo, activity) {
-        // A journal that can't be read may hold reports: the map is kept.
-        Ok(journal) => journal
-            .events(mark.journal)
-            .map_or(true, |events| !events.is_empty()),
-        Err(_) => false,
+    match Journal::open(map, repo, activity).and_then(|journal| journal.latest_event()) {
+        // A restored or recreated database can reuse a sequence number.
+        // A mark with just a number cannot prove that the event is ours.
+        Ok(Some(event)) => mark.is_none_or(|m| {
+            event["seq"].as_i64() != Some(m.journal)
+                || m.journal_tip.as_deref() != Some(&evidence::digest(event.to_string().as_bytes()))
+        }),
+        Ok(None) => mark.is_some_and(|m| m.journal != 0),
+        Err(_) => true,
     }
 }
 
@@ -1117,6 +1170,7 @@ fn mark_path(map: &Path) -> PathBuf {
 struct Mark {
     digest: String,
     journal: i64,
+    journal_tip: Option<String>,
     update: Option<String>,
 }
 
@@ -1126,43 +1180,51 @@ fn drawn_mark(map: &Path) -> Option<Mark> {
     Some(Mark {
         digest: mark["digest"].as_str()?.to_owned(),
         journal: mark["journal"].as_i64().unwrap_or(0),
+        journal_tip: mark["journal_tip"].as_str().map(str::to_owned),
         update: mark["update"].as_str().map(str::to_owned),
     })
 }
 
-/// Marks a map as drawn by this command just now, with what lay beside it already. A mark that can't be written only
-/// means the map is kept next time; a journal that can't be read, that each report in it counts as work.
-fn mark_drawn(map: &Path, bytes: &[u8], repo: &Path, activity: Option<&Path>) {
-    let journal = Journal::open(map, repo, activity)
-        .and_then(|journal| journal.events(0))
+/// Snapshot only the last journal entry and an outstanding proposal. A
+/// missing mark is conservative, as is an unreadable or changed journal.
+fn drawing_mark(map: &Path, bytes: &[u8], repo: &Path, activity: Option<&Path>) -> Value {
+    let latest = Journal::open(map, repo, activity)
+        .and_then(|journal| journal.latest_event())
         .ok()
-        .and_then(|events| events.last().and_then(|e| e["seq"].as_i64()))
-        .unwrap_or(0);
+        .flatten();
+    let journal = latest.as_ref().and_then(|e| e["seq"].as_i64()).unwrap_or(0);
+    let journal_tip = latest.map(|e| evidence::digest(e.to_string().as_bytes()));
     let update = fs::read(map_update::proposal_path(map))
         .ok()
         .map(|b| evidence::digest(&b));
-    let mark = json!({"digest": evidence::digest(bytes), "journal": journal, "update": update});
-    let _ = write_atomically(&mark_path(map), mark.to_string().as_bytes());
+    json!({"digest":evidence::digest(bytes),"journal":journal,"journal_tip":journal_tip,"update":update})
 }
 
 /// Copies the map at `map` to `<name>.json.before-refresh-<UTC time>` beside it, before it is drawn over.
-fn keep_before_refresh(map: &Path) -> Result<Option<PathBuf>, String> {
-    if !map.is_file() {
-        return Ok(None);
-    }
+fn keep_before_refresh(map: &Path, previous: &[u8]) -> Result<PathBuf, String> {
     let name = map
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .and_then(|n| n.to_str())
+        .ok_or("missing map name")?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-    let mut copy = map.with_file_name(format!("{name}.before-refresh-{stamp}"));
-    let mut n = 2;
-    while fs::symlink_metadata(&copy).is_ok() {
-        copy = map.with_file_name(format!("{name}.before-refresh-{stamp}-{n}"));
-        n += 1;
+    let mut staged = staged_file(map, previous)?;
+    let mut n = 1;
+    loop {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let copy = map.with_file_name(format!("{name}.before-refresh-{stamp}{suffix}"));
+        match staged.persist_noclobber(&copy) {
+            Ok(_) => return Ok(copy),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = e.file;
+                n += 1;
+            }
+            Err(e) => return Err(e.error.to_string()),
+        }
     }
-    fs::copy(map, &copy).map_err(|e| e.to_string())?;
-    Ok(Some(copy))
 }
 
 /// Files the map's code locations name, when the code was not read.
@@ -1192,14 +1254,19 @@ fn largest_folder(map: &Value) -> Option<String> {
         .map(|(dir, _)| dir.to_owned())
 }
 
-/// Writes by way of a file beside it, renamed over it, so a browser reloading the page never reads half of one.
-pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
+fn staged_file(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let dir = path.parent().ok_or("no folder")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     file.write_all(data)
         .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Writes by way of a file beside it, renamed over it, so a browser reloading the page never reads half of one.
+pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut file = staged_file(path, data)?;
     // A browser reading the old page can hold it open for a moment on Windows.
     let mut tries = 0;
     loop {

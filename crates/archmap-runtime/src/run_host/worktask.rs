@@ -12,12 +12,7 @@ impl TaskHost {
         let mut session = self.session()?;
         let before = self.work.snapshot()?;
         let current = tree::files(&self.work)?;
-        let mut net = self.work.changed_files()?;
-        if !self.work.map.starts_with(&self.work.repo)
-            && git::digest_file(&self.work.map)? != git::digest_file(&self.work.original_map)?
-        {
-            net.insert("@external-map".into());
-        }
+        let net = self.final_changes()?;
         let changed = if let Some(token) = previous {
             let seq = token
                 .strip_prefix("stage-")
@@ -225,7 +220,7 @@ impl TaskHost {
         if !self.work.map.starts_with(&self.work.repo)
             && git::digest_file(&self.work.original_map)? != map_hash
         {
-            net.insert("@external-map".into());
+            net.insert(EXTERNAL_MAP.into());
         }
         if let Err(e) = candidate.accept(&before, &net) {
             issues.push(json!({"owner_id":"","status":"unverified","reason":e}))

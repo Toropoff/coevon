@@ -216,6 +216,23 @@ impl Drill {
     fn send(&self) {
         let a = app();
         let path = self.path.borrow().clone();
+        // Keep the inspector and its order on the step being shown.
+        if let (Some(d), Some(place)) = (a.data(), path.last()) {
+            let id = place["id"].as_str().unwrap_or_default();
+            let selection = match place["kind"].as_str() {
+                Some("step") if d.is_step(id) => Some(vec![id.to_owned()]),
+                Some("module") if d.is_mod(id) => Some(vec![id.to_owned()]),
+                Some("stage") => d
+                    .stage(id)
+                    .map(|s| s.nodes.iter().map(|n| n.id.clone()).collect()),
+                _ => None,
+            };
+            if let Some(ids) = selection
+                && ids != a.sel()
+            {
+                a.select(ids, None);
+            }
+        }
         if path.is_empty() {
             a.pages().graph.focus_map_soon();
         }
@@ -258,6 +275,11 @@ impl Drill {
         let reading = text(&raw, "state") == "reading";
         if raw["layer"].is_object() {
             self.render(&raw["layer"]);
+            let warning = text(&raw, "changesProblem");
+            if !warning.is_empty() {
+                self.legend
+                    .set_text(&format!("{warning}\n{}", self.scene.borrow().legend));
+            }
             let mut said = self.scene.borrow().summary.clone();
             if reading {
                 said += &tr!("drill-reading-code-again");
@@ -521,29 +543,16 @@ impl Drill {
     }
     pub async fn ask_about(self: Rc<Self>, f: Value) {
         let a = app();
-        if a.data().is_none() {
-            return;
-        }
-        if a.host
-            .get::<crate::model::host_types::ChatState>("chat")
-            .is_some_and(|c| c.live.is_some())
-        {
-            a.message(&tr!("drillin-reply-being-written-ask"), false);
-            a.open_chat(None);
-            return;
-        }
-        let steps = self.steps(&f);
-        if steps.is_empty() {
-            a.open_chat(Some("Ask"));
-        } else {
-            a.select(steps, None);
-            a.ask_about("Ask").await;
-        }
-        a.ask("chatContext", json!({ "addFile": text(&f, "file") }))
+        if let Some(d) = a.data() {
+            a.focus_chat(
+                &d,
+                "Ask",
+                self.steps(&f),
+                Some(shared::about(&f)),
+                Some(text(&f, "file").to_owned()),
+            )
             .await;
-        a.ask("chatDraft", json!({ "text": shared::about(&f) }))
-            .await;
-        a.pages().chat.focus_input();
+        }
     }
     pub fn copy_brief(&self, layer: &Value) {
         let a = app();

@@ -66,8 +66,8 @@ fn commit(
             }
         }
     }
-    project::update_settings(file, |all| {
-        let prefs = all.entry(p.key.clone()).or_insert_with(|| current.clone());
+    project::update_settings(file, &p.key, |row| {
+        let prefs = row.get_or_insert_with(|| current.clone());
         if prefs.roles != saved {
             return Err(io::Error::other(say("roles-roles-were-updated-from", &[])));
         }

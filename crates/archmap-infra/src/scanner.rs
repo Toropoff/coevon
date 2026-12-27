@@ -52,6 +52,22 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         })
         .collect()
 });
+// Only called on lines the scan classified as HTTP. Reuse the rule's
+// URL capture instead of treating the first string on the line as a URL.
+pub(crate) fn http_paths(line: &str, serves: bool) -> impl Iterator<Item = (usize, &str)> {
+    RULES
+        .iter()
+        .filter(move |r| {
+            if serves {
+                r.spec.action == "HTTP 接口"
+            } else {
+                r.spec.category == "外部 HTTP"
+            }
+        })
+        .flat_map(move |r| r.rx.captures_iter(line))
+        .filter_map(|m| Some((m.get(0)?.start(), m.get(1)?.as_str())))
+}
+
 pub(crate) fn generic_carrier(ty: &str) -> bool {
     RULES.iter().any(|r| r.spec.carrier && r.rx.is_match(ty))
 }
@@ -82,12 +98,19 @@ pub(crate) fn handoff_slots(call: &str) -> Option<Vec<usize>> {
             .collect(),
     )
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Inputs {
+    Legacy,
+    Map,
+    System,
+}
 fn collect(
     path: &Path,
     root: &Path,
-    legacy: bool,
+    mode: Inputs,
     list: &mut Vec<(PathBuf, bool)>,
 ) -> Result<(), String> {
+    let legacy = mode == Inputs::Legacy;
     let dir = fs::read_dir(path).map_err(|e| e.to_string())?;
     for e in dir {
         let e = e.map_err(|e| e.to_string())?;
@@ -100,7 +123,11 @@ fn collect(
             }
             continue;
         }
-        if dunce::canonicalize(&p).map_err(|e| e.to_string())? != p {
+        // System scans check each regular file in its worker immediately
+        // before opening it. Resolve directories here before descending.
+        if (mode != Inputs::System || !ty.is_file())
+            && dunce::canonicalize(&p).map_err(|e| e.to_string())? != p
+        {
             continue;
         }
         let name = e.file_name();
@@ -109,7 +136,10 @@ fn collect(
             if !source_code::RULES.skip.contains(name.as_ref())
                 && (!name.starts_with('.') || name == ".claude-plugin")
             {
-                collect(&p, root, legacy, list)?;
+                if mode == Inputs::System && source_code::RULES.vendor.contains(name.as_ref()) {
+                    continue;
+                }
+                collect(&p, root, mode, list)?;
             }
         } else if ty.is_file() && source_code::language(&p).is_some() {
             let oversized = e.metadata().map_err(|e| e.to_string())?.len() > 2_000_000;
@@ -448,6 +478,71 @@ fn callback_key(arg: &str, future: bool) -> Option<(String, CallbackForm)> {
 type Hit = (String, usize, String, String);
 type Use = (String, String, usize);
 type Interface = (String, String);
+// Extra positions for the one-file system scan. Keep the serialized
+// inventory and legacy reader unchanged.
+#[derive(Default)]
+pub(crate) struct SystemHits {
+    pub resumed: std::collections::HashSet<usize>,
+    pub messages: BTreeMap<String, Vec<MessageHit>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageRule {
+    Both,
+    Previous,
+    Current,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct MessageHit {
+    pub writes: bool,
+    pub line: usize,
+    pub column: usize,
+    pub rule: MessageRule,
+    pub literal: Option<usize>,
+}
+
+// The inventory's short labels are not necessarily complete channel names.
+// Require a closing quote and delimiter before matching across repositories.
+static EVENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\.(emit|on|once|addListener|publish|subscribe)\s*\(\s*(?:'([^'\\]+)'|"([^"\\]+)"|\x60([^\x60\\]+)\x60)\s*([,)]|/\*|//|#|$)"#).unwrap()
+});
+
+pub(crate) fn may_gain_messages(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).map_or(true, |text| {
+        EVENT.is_match(text)
+            || RULES
+                .iter()
+                .any(|r| r.spec.target == "arg0" && r.rx.is_match(text))
+    })
+}
+
+impl SystemHits {
+    fn events(&mut self, line: &str, number: usize) {
+        for m in EVENT.captures_iter(line) {
+            let method = &m[1];
+            if matches!(method, "on" | "once" | "addListener") && &m[5] == ")" {
+                continue;
+            }
+            let Some(key) = m.get(2).or_else(|| m.get(3)).or_else(|| m.get(4)) else {
+                continue;
+            };
+            if m.get(4).is_some() && key.as_str().contains("${") {
+                continue;
+            }
+            self.messages
+                .entry(key.as_str().into())
+                .or_default()
+                .push(MessageHit {
+                    writes: matches!(method, "emit" | "publish"),
+                    line: number,
+                    column: m.get(0).unwrap().start(),
+                    rule: MessageRule::Current,
+                    literal: Some(key.start() - 1),
+                });
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ScanOrder {
     handoffs: Vec<String>,
@@ -510,6 +605,36 @@ impl Scan {
     pub fn run(root: &Path, all: bool) -> Result<Self, String> {
         Self::read_tree(root, all, None, None)
     }
+    /// Read each checked file once, preserving path order and bounding
+    /// the number of live file buffers by the shared worker limit.
+    pub(crate) fn for_system<T: Send>(
+        root: &Path,
+        visit: impl Fn(&Path, &[u8]) -> Result<T, String> + Sync,
+    ) -> Result<Vec<T>, String> {
+        let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
+        let mut files = Vec::new();
+        collect(&root, &root, Inputs::System, &mut files)?;
+        files.sort_unstable();
+        crate::parallel::map(&files, |(file, _)| {
+            let path = root.join(file);
+            if dunce::canonicalize(&path).map_err(|e| e.to_string())? != path {
+                return Ok(None);
+            }
+            let data = fs::read(&path).map_err(|e| e.to_string())?;
+            visit(file, &data).map(Some)
+        })
+        .into_iter()
+        .filter_map(Result::transpose)
+        .collect()
+    }
+
+    pub(crate) fn system_file(file: &Path, source: &str) -> Result<(Self, SystemHits), String> {
+        let mut single = Self::default();
+        let mut hits = SystemHits::default();
+        single.read(file, source, None, None, Some(&mut hits))?;
+        Ok((single, hits))
+    }
+
     pub(crate) fn for_map(root: &Path) -> Result<(Self, Vec<MapHit>), String> {
         let mut hits = Vec::new();
         let scan = Self::read_tree(root, false, None, Some(&mut hits))?;
@@ -547,7 +672,12 @@ impl Scan {
         let legacy = order.is_some();
         let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
         let mut files = vec![];
-        collect(&root, &root, legacy, &mut files)?;
+        collect(
+            &root,
+            &root,
+            if legacy { Inputs::Legacy } else { Inputs::Map },
+            &mut files,
+        )?;
         if legacy && cfg!(windows) {
             // Windows pathlib sorts case-insensitively, one path component at a time.
             files.sort_by_cached_key(|(path, _)| {
@@ -583,7 +713,13 @@ impl Scan {
             if legacy && src.contains(PYTHON_LINE_BREAKS) {
                 src = src.replace(PYTHON_LINE_BREAKS, "\n").into();
             }
-            scan.read(&file, &src, order.as_deref_mut(), map_hits.as_deref_mut())?;
+            scan.read(
+                &file,
+                &src,
+                order.as_deref_mut(),
+                map_hits.as_deref_mut(),
+                None,
+            )?;
         }
         scan.sizes.sort_by(|a, b| b.cmp(a));
         Ok(scan)
@@ -594,6 +730,7 @@ impl Scan {
         source: &str,
         mut order: Option<&mut ScanOrder>,
         mut map_hits: Option<&mut Vec<MapHit>>,
+        mut system: Option<&mut SystemHits>,
     ) -> Result<(), String> {
         let rel = file.to_string_lossy().replace('\\', "/");
         let lang = source_code::language(file).ok_or("未知语言")?;
@@ -684,7 +821,19 @@ impl Scan {
                     && !stripped.starts_with("// @")
                     && !stripped.starts_with("// =="))
             {
-                continue;
+                // A block comment may finish before a real call on this
+                // line. Only the system scan checks each match in the tree.
+                if let Some(hits) = system.as_deref_mut().filter(|_| {
+                    (stripped.starts_with("/*") || stripped.starts_with("* "))
+                        && stripped.contains("*/")
+                }) {
+                    hits.resumed.insert(i + 1);
+                } else {
+                    continue;
+                }
+            }
+            if let Some(hits) = system.as_deref_mut() {
+                hits.events(line, i + 1);
             }
             let line_owner = std::cell::OnceCell::new();
             let joined = std::cell::OnceCell::new();
@@ -847,18 +996,35 @@ impl Scan {
                         "handoff" => {
                             let mut operation = spec.action.as_str();
                             let mut label = call.chars().take(40).collect::<String>();
+                            let mut prior_queue = None;
                             let obj = if how == "arg0" {
                                 let symbol = cap(&m, 1);
                                 let l = joined_line();
-                                let first = l
-                                    .find(symbol)
-                                    .and_then(|p| {
-                                        l[p + symbol.len()..]
-                                            .find('(')
-                                            .map(|j| p + symbol.len() + j)
-                                    })
-                                    .and_then(|j| args(l, j).0.first().map(|s| ident(s)))
-                                    .unwrap_or_default();
+                                let previous = || {
+                                    l.find(symbol)
+                                        .and_then(|p| {
+                                            l[p + symbol.len()..]
+                                                .find('(')
+                                                .map(|j| p + symbol.len() + j)
+                                        })
+                                        .and_then(|j| args(l, j).0.first().map(|s| ident(s)))
+                                        .unwrap_or_default()
+                                };
+                                let first = if legacy {
+                                    previous()
+                                } else {
+                                    // joined_line trims the first line. Use this
+                                    // match's opening parenthesis instead of the
+                                    // first occurrence of the symbol on the line.
+                                    let indent = line.len() - line.trim_start().len();
+                                    let j = m.get(0).unwrap().end() - 1 - indent;
+                                    let current =
+                                        args(l, j).0.first().map(|s| ident(s)).unwrap_or_default();
+                                    if system.is_some() {
+                                        prior_queue = Some(previous());
+                                    }
+                                    current
+                                };
                                 label = symbol.into();
                                 operation = verb(symbol);
                                 if operation == "建" {
@@ -874,6 +1040,43 @@ impl Scan {
                             } else {
                                 name(&m, how, i, &defs, legacy)
                             };
+                            if let Some(hits) = system.as_deref_mut() {
+                                if matches!(operation, "读" | "写") {
+                                    let mut hit = MessageHit {
+                                        writes: operation == "写",
+                                        line: i + 1,
+                                        column: m.get(0).unwrap().start(),
+                                        rule: MessageRule::Both,
+                                        literal: m
+                                            .get(1)
+                                            .filter(|arg| {
+                                                how == "g1"
+                                                    && line[..arg.start()]
+                                                        .ends_with(['\'', '"', '\x60'])
+                                            })
+                                            .map(|arg| arg.start() - 1),
+                                    };
+                                    if call.starts_with('.') {
+                                        // The complete event matches were collected above.
+                                        hit.rule = MessageRule::Previous;
+                                    } else if let Some(old) = prior_queue.filter(|old| old != &obj)
+                                    {
+                                        if !old.is_empty() {
+                                            hits.messages.entry(old).or_default().push(
+                                                MessageHit {
+                                                    rule: MessageRule::Previous,
+                                                    ..hit
+                                                },
+                                            );
+                                        }
+                                        hit.rule = MessageRule::Current;
+                                    }
+                                    if !obj.is_empty() {
+                                        hits.messages.entry(obj).or_default().push(hit);
+                                    }
+                                }
+                                continue;
+                            }
                             if !obj.is_empty() {
                                 record(
                                     &mut self.handoffs,

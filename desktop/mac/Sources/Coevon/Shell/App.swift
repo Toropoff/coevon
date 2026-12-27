@@ -63,6 +63,8 @@ struct Picked {
 
     var choices: WindowState
     var state = MapState()
+    private var savedState = MapState()
+    private var checkingClose = false
     var picked = Picked()
     private var launch: Launch
     private(set) var data: MapData?
@@ -78,7 +80,14 @@ struct Picked {
     private var isFirst = true
     private var newModule: String?
     private var hostRevision: String?
-    private var shownProject: String?
+    private var connecting: Task<Void, Never>?
+    private var opening = false
+    private var openQueue: [CheckedContinuation<Void, Never>] = []
+    private struct ShownProject: Equatable {
+        let identity: String
+        let revision: String
+    }
+    private var shownProject: ShownProject?
     private var lastActivity: String?
     private var watched: (root: String, watch: Watch?) = ("", nil)
     private var isAsking = false
@@ -209,33 +218,49 @@ struct Picked {
 
     // MARK: Opening
 
-    func open(_ path: String, repo: String? = nil, inHost: Bool = false) async {
+    func open(_ path: String, repo: String? = nil, inHost: Bool = false, history: Int? = nil) async {
+        // Selection and draft saves must finish before the next open begins.
+        if opening { await withCheckedContinuation { openQueue.append($0) } }
+        opening = true
+        defer {
+            if openQueue.isEmpty { opening = false } else { openQueue.removeFirst().resume() }
+        }
+        guard !mayEnd else { return }
         var p = fullPath(path)
         if isFolder(p) { p += "/docs/arch-map.json" }
-        if map != nil {
-            pages.chat.saveDraft()
-            save()
+        let repo = repo.flatMap { $0.isBlank ? nil : fullPath($0) }
+        var accepted = inHost
+        if let previous = map {
+            if let problem = saveProblem(), !(await discardState(problem)) {
+                if inHost { await openInHost(previous) }
+                return
+            }
+            if !inHost, !host.isConnected, pages.chat.pendingDraft || pages.todo.pendingEdits,
+               !(await discardState(tr("host-background-service-isn-t-2"))) { return }
+            if !inHost && host.isConnected {
+                guard await pages.todo.saveEdits(), await pages.chat.saveNow(flush: false), await selectProject(p, repo) else { return }
+                pages.chat.acceptProject()
+                accepted = true
+            }
         }
         lastActivity = nil
         newModule = nil
-        let repo = repo.flatMap { $0.isBlank ? nil : fullPath($0) }
         opened = (p, repo)
-        trail.step(p, repo)
+        trail.step(p, repo, history: history)
         data = nil
         picked = Picked()
         Activity.preview(nil)
         Activity.filter(nil)
         Activity.clearDrafts()
         pages.guide.clear()
-        state = MapState(map: p)
-        if launch.agent { state.details = true }
+        saveSoon.stop()
+        pages.todo.discardEdits()
+        state = MapState()
         isFirst = true
-        if launch.view == nil { turn(to: launch.select != nil || launch.trace != nil ? "graph" : state.view) }
-        if launch.agent { chrome.set(tab: "chat") }
         let load = go { await self.reload() }
         if !host.isConnected {
             await connect()
-        } else if inHost {
+        } else if accepted {
             hostRevision = project?.revision
             await readRecent()
         } else {
@@ -260,7 +285,13 @@ struct Picked {
         guard reading == mine else { return }
         isLoading = false
         switch read {
-        case .success(let d): apply(d, external: external)
+        case .success(let d):
+            if let current = data, current.stateKey != d.stateKey || !samePath(current.repo, d.repo)
+                || !samePath(current.diskPath("."), d.diskPath(".")) {
+                message(tr("map-watch-outside-change-switched-map"), problem: true)
+                return
+            }
+            apply(d, external: external)
         case .failure(let e) where data == nil:
             problem = e.said
             refresh()
@@ -270,6 +301,18 @@ struct Picked {
 
     private func apply(_ d: MapData, external: Bool) {
         let first = isFirst
+        if first {
+            state = MapState(map: d.stateKey)
+            savedState = state
+            if launch.agent { state.details = true }
+            if launch.view == nil {
+                turn(to: launch.select != nil || launch.trace != nil ? "graph" : state.view)
+            } else {
+                // The startup page was selected before the map's saved state was loaded.
+                state.view = view
+            }
+            if launch.agent { chrome.set(tab: "chat") }
+        }
         isFirst = false
         let (select, trace) = first ? (launch.select, launch.trace) : (nil, nil)
         (launch.select, launch.trace) = (nil, nil)
@@ -327,19 +370,35 @@ struct Picked {
     // MARK: The background service
 
     func connect() async {
+        if let connecting { return await connecting.value }
+        let job = go { [self] in await connectOnce() }
+        connecting = job
+        await job.value
+        connecting = nil
+    }
+    private func connectOnce() async {
         do {
             try await host.begin()
             lost = nil
             if Words.current != "zh-CN" { await quietly("setLanguage", ["code": .string(Words.current)]) }
-            if let map { await openInHost(map) }
+            if let map {
+                await openInHost(map)
+                _ = await pages.chat.saveNow()
+                _ = await pages.todo.saveEdits()
+            }
         } catch { lost = error.said }
         refresh()
     }
+    private func selectProject(_ path: String, _ repo: String?) async -> Bool {
+        let previous = hostRevision
+        hostRevision = nil
+        let accepted = await ask("openProject", ["map": .string(path), "repo": JSON(repo)])
+        if !accepted { hostRevision = previous }
+        return accepted
+    }
     func openInHost(_ path: String) async {
         guard host.isConnected else { return }
-        hostRevision = nil
-        let asked = await ask("openProject", ["map": .string(path), "repo": JSON(chosenRepo)])
-        if asked, map == path { hostRevision = project?.revision }
+        if await selectProject(path, chosenRepo), map == path { hostRevision = project?.revision }
         await readRecent()
     }
     /// Asks the service; a refusal is shown. Whether it was done.
@@ -391,17 +450,16 @@ struct Picked {
             reloadSoon.restart()
             hostRevision = now
         }
-        let now = project.map { "\($0.map)\n\($0.repo)\n\($0.revision)" }
+        let now = project.map { ShownProject(identity: $0.identity, revision: $0.revision) }
         let before = shownProject
         shownProject = now
         if now != before {
-            func map(_ s: String?) -> Substring? { s?.split(separator: "\n", omittingEmptySubsequences: false).first }
-            if map(now) != map(before) { decisionsSeen = nil }
+            if now?.identity != before?.identity { decisionsSeen = nil }
             lastActivity = nil
             if now != nil { lookAtActivity() }
         }
         watchActivity()
-        pages.graph.drill.show(map: project?.map)
+        pages.graph.drill.show(map: project?.identity)
     }
 
     // MARK: What agents did
@@ -556,8 +614,8 @@ struct Picked {
         pages.changes.show(step)
     }
     func openTask(_ id: String) {
-        turn(to: "tasks")
-        if host.task?.id != id { send("openTask", ["id": .string(id)]) }
+        if view != "tasks" { turn(to: "tasks") }
+        pages.tasks.open(id)
     }
     func openChat(_ mode: String? = nil) {
         chrome.open(pane: "chat")
@@ -569,25 +627,32 @@ struct Picked {
     func showDetails() { if !chrome.isPaneOpen { chrome.open(pane: "details") } }
     /// Starts a question (or a requirement) about what is selected.
     func ask(about mode: String) async {
-        guard !isAsking, data != nil, !sel.isEmpty, let now = host.chat else { return }
-        if now.live != nil {
-            message(tr("hostui-reply-being-written-ask"))
-            return openChat()
+        guard let data, !sel.isEmpty else { return }
+        _ = await focusChat(data, mode: mode, steps: sel)
+    }
+
+    func focusChat(_ d: MapData, mode: String, steps: [String], text: String? = nil, file: String? = nil) async -> Bool {
+        guard !isAsking, data === d, let c = host.chat else { return false }
+        guard let key = c.projectKey, let p = project, p.revision == d.doc.revision,
+              samePath(p.repo, d.repo), samePath(p.map, d.path) else {
+            message(tr("guide-stale"), problem: true)
+            return false
+        }
+        if c.live != nil || text != nil && (pages.chat.hasDraft || !c.draft.isEmpty || !c.files.isEmpty || c.feedbackTo != nil) {
+            message(tr(c.live != nil ? "hostui-reply-being-written-ask" : "guide-keep-draft"))
+            openChat()
+            return false
         }
         isAsking = true
-        let done = await startAsking(mode, sel)
-        isAsking = false
-        if done { openChat(mode) }
-    }
-    private func startAsking(_ mode: String, _ ids: [String]) async -> Bool {
-        guard await ask("chatPage", ["page": 0]), await ask("setChat", ["mode": .string(mode)]) else { return false }
-        // A requirement already being talked about stays its own conversation.
-        if mode == "Business", host.chat?.turns.contains(where: { $0.mode == "Business" && $0.current }) == true {
-            guard await ask("newChat"), await ask("setChat", ["mode": .string(mode)]) else { return false }
-        }
-        guard let had = host.chat?.steps else { return false }
-        for s in had where !ids.contains(s) { guard await ask("chatContext", ["removeStep": .string(s)]) else { return false } }
-        for i in ids where !had.contains(i) { guard await ask("chatContext", ["addStep": .string(i)]) else { return false } }
+        defer { isAsking = false }
+        if text == nil, !(await pages.chat.saveNow()) { return false }
+        let request: JSON = [
+            "projectKey": .string(key), "revision": .string(d.doc.revision), "mode": .string(mode),
+            "steps": JSON(steps), "file": JSON(file), "text": JSON(text),
+        ]
+        guard data === d, await ask("askAbout", request), data === d, host.chat?.projectKey == key else { return false }
+        if text != nil, !steps.isEmpty { select(steps) }
+        openChat()
         return true
     }
 
@@ -613,15 +678,23 @@ struct Picked {
         if !scope.isEmpty { go { await self.quietly("orderScope", ["files": JSON(scope), "label": .string(label)]) } }
     }
     func add(_ baskets: [Basket]) async -> Bool {
-        guard await ask("addBaskets", ["items": JSON(baskets.map(\.json))]) else { return false }
+        guard let d = data, let p = project, samePath(d.path, p.map), samePath(d.repo, p.repo),
+              let key = host.chat?.projectKey else {
+            message(tr("guide-stale"), problem: true)
+            return false
+        }
+        guard await ask("addBaskets", [
+            "items": JSON(baskets.map(\.json)), "projectKey": .string(key), "revision": .string(d.doc.revision),
+        ]) else { return false }
         message(tr("hostui-added-do-list-in", ["host": host.todos?.items.count ?? 0]))
         return true
     }
     @discardableResult func addToTodo() async -> Bool {
         guard data != nil, !sel.isEmpty else { return false }
-        let note = state.note
-        guard await add([Basket(ids: sel, action: state.action, goals: state.goals, note: note)]) else { return false }
-        if state.note == note {
+        let source = map, repo = chosenRepo, steps = sel
+        let note = state.note, action = state.action, goals = state.goals
+        guard await add([Basket(ids: steps, action: action, goals: goals, note: note)]) else { return false }
+        if map == source, chosenRepo == repo, sel == steps, state.note == note, state.action == action, state.goals == goals {
             state.note = ""
             pages.details.syncComposer()
             save()
@@ -762,7 +835,20 @@ struct Picked {
     // MARK: Keeping and leaving
 
     func saveLater() { saveSoon.restart() }
-    func save() { if let map, !isFirst { state.save(map: map) } }
+    private func saveProblem() -> String? {
+        guard let data, !isFirst else { return nil }
+        do {
+            try state.save(map: data.stateKey, since: &savedState)
+            return nil
+        } catch StateSaveError.conflict { return tr("window-state-conflict") }
+        catch { return tr("window-state-unavailable") }
+    }
+    func save() {
+        if let issue = saveProblem() { message(issue, problem: true) }
+    }
+    private func discardState(_ problem: String) async -> Bool {
+        await confirm(tr("window-state-unsaved"), problem, tr("window-state-discard"))
+    }
     func saveWindow() {
         choices.maximized = window.isZoomed
         let size = window.frame.size
@@ -771,8 +857,36 @@ struct Picked {
     }
     /// Asks first when closing would stop work.
     func mayClose() -> Bool {
-        if mayEnd || !host.isConnected { return true }
-        let (running, isReplying, drafting) = (host.running.count, host.chat?.live != nil, entry.draftingAside)
+        if mayEnd { return true }
+        if !checkingClose {
+            checkingClose = true
+            go { [self] in
+                defer { checkingClose = false }
+                guard await canLeave() else { return }
+                mayEnd = true
+                later { NSApplication.shared.terminate(nil) }
+            }
+        }
+        return false
+    }
+
+    private func canLeave() async -> Bool {
+        if let issue = saveProblem(), !(await discardState(issue)) { return false }
+        if !host.isConnected {
+            if !pages.chat.pendingDraft && !pages.todo.pendingEdits { return true }
+            return await discardState(tr("host-background-service-isn-t-2"))
+        }
+        if map != nil {
+            let problem = await within(5000) { [self] in
+                guard await pages.todo.saveEdits(), await pages.chat.saveNow(flush: false) else { return tr("window-state-unavailable") }
+                do {
+                    _ = try await host.call("savePreferences")
+                    return ""
+                } catch { return error.said }
+            } ?? tr("window-state-unavailable")
+            if !problem.isEmpty, !(await discardState(problem)) { return false }
+        }
+        let (running, isReplying, drafting) = (host.running.count, host.chat?.busy == true || host.chat?.live != nil, entry.draftingAside)
         if running == 0, !isReplying, drafting == nil { return true }
         var (what, body): ([String], [String]) = ([], [])
         if running > 0 {
@@ -785,19 +899,11 @@ struct Picked {
             what.append(tr("hostui-draft-still-running", ["name": drafting]))
             body.append(tr("hostui-closing-stops-draft"))
         }
-        go { [self] in
-            let title = tr("hostui-close-anyway", ["what": joined(what)])
-            guard await confirm(title, body.joined(separator: "\n"), tr("hostui-stop-close")) else { return }
-            mayEnd = true
-            // Leaving waits for `end()`, whose work can't begin before this one is over.
-            later { NSApplication.shared.terminate(nil) }
-        }
-        return false
+        let title = tr("hostui-close-anyway", ["what": joined(what)])
+        return await confirm(title, body.joined(separator: "\n"), tr("hostui-stop-close"))
     }
     /// The service stops its agents before it ends, and the program waits for that with its window already gone.
     func end() {
-        pages.chat.saveDraft()
-        save()
         saveWindow()
         window.orderOut(nil)
         go { [self] in

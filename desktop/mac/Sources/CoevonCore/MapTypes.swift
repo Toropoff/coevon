@@ -294,6 +294,7 @@ public struct AnchorDiagnostic: Record {
     }
 }
 public struct Resolved: Record {
+    public var stateScope: String?
     public var checkIncomplete: Bool = false
     public var anchors: [AnchorDiagnostic] = []
     public var links: Ordered<Ordered<LinkInfo>> = Ordered<Ordered<LinkInfo>>()
@@ -303,6 +304,7 @@ public struct Resolved: Record {
     public var team: TeamInfo = TeamInfo()
     public init() {}
     public init(_ json: JSON) {
+        stateScope = json.at("state_scope")
         checkIncomplete = json.at("check_incomplete")
         anchors = json.at("anchors")
         links = json.at("links")

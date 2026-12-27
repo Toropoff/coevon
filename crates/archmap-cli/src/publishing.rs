@@ -174,6 +174,9 @@ fn project_page<T>(
         };
         problems.extend(warning);
         if format == Format::Export {
+            if let Some(scope) = ws.state_scope(path, doc, bound.rebind_root) {
+                resolved.insert("state_scope".into(), scope.into());
+            }
             resolved.insert("anchors".into(), Value::Array(rows));
         }
         let edges = if format == Format::Markdown {
@@ -936,6 +939,17 @@ mod tests {
         fs::write(&map, &text).unwrap();
         let doc: MapDocument = serde_json::from_str(&text).unwrap();
         let ws = Workspace::bind(&map, &doc, None).unwrap();
+        // Even an explicit default binding uses the original window file.
+        assert_eq!(ws.state_scope(&map, &doc, true), None);
+        let other = tempfile::tempdir().unwrap();
+        let rebound = Workspace::bind(&map, &doc, Some(other.path())).unwrap();
+        let scope = rebound.state_scope(&map, &doc, true).unwrap();
+        assert!(scope.starts_with("workspace-"));
+        let read = |repo: &Path| {
+            with_project(&map, &doc, text.as_bytes(), Some(repo), Format::Export, Ok).unwrap()
+        };
+        assert!(read(repo)["resolved"].get("state_scope").is_none());
+        assert_eq!(read(other.path())["resolved"]["state_scope"], scope);
         let bound = Bound {
             ws: &ws,
             bytes: text.as_bytes(),

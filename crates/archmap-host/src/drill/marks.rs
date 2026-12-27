@@ -1,62 +1,72 @@
 //! Which functions on a layer are being changed: a change inside a method on the same layer marks the method, not also
 //! the class around it; the class is marked for changes in its own lines. Changes in a task's worktree come first.
 use super::watch::Changes;
+use archmap_infra::changes::touched_spans;
 use serde_json::Value;
+use std::collections::HashMap;
 
-/// A function on a layer: its file and its first and last lines.
-fn span(map: &serde_json::Map<String, Value>) -> Option<(String, u64, u64)> {
+type Span = (u64, u64);
+type Marks = HashMap<String, HashMap<Span, &'static str>>;
+
+fn span(map: &serde_json::Map<String, Value>) -> Option<(&str, Span)> {
     let file = map.get("file")?.as_str()?;
     let line = map.get("line")?.as_u64()?;
     let end = map.get("endLine")?.as_u64()?;
-    Some((file.to_owned(), line, end.max(line)))
+    Some((file, (line, end.max(line))))
 }
 
-fn spans(value: &Value, out: &mut Vec<(String, u64, u64)>) {
+fn spans(value: &Value, out: &mut HashMap<String, Vec<Span>>) {
     match value {
         Value::Array(items) => items.iter().for_each(|v| spans(v, out)),
         Value::Object(map) => {
-            out.extend(span(map));
+            if let Some((file, range)) = span(map) {
+                out.entry(file.to_owned()).or_default().push(range);
+            }
             map.values().for_each(|v| spans(v, out));
         }
         _ => {}
     }
 }
 
-/// Marks the functions on a layer that are being changed. A change inside a method on the same layer marks the method,
-/// not also the class around it; the class is marked for changes in its own lines.
+/// Resolve each file once per source. A task takes priority only over work
+/// that touched the same definition, even when the hunks overlap.
 pub(super) fn mark(value: &mut Value, changes: &Changes) {
-    let mut all = Vec::new();
+    if changes.is_empty() {
+        return;
+    }
+    let mut all = HashMap::new();
     spans(value, &mut all);
-    mark_among(value, changes, &all);
-}
-
-fn mark_among(value: &mut Value, changes: &Changes, all: &[(String, u64, u64)]) {
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(|v| mark_among(v, changes, all)),
-        Value::Object(map) => {
-            if let Some((file, line, end)) = span(map)
-                && let Some(ranges) = changes.get(&file)
-            {
-                let inner = |a: u64, b: u64| {
-                    all.iter().any(|(f, l, e)| {
-                        *f == file
-                            && line <= *l
-                            && *e <= end
-                            && (*l, *e) != (line, end)
-                            && a <= *e
-                            && *l <= b
-                    })
-                };
-                let hit = |kind| {
-                    ranges
-                        .iter()
-                        .any(|&(a, b, k)| k == kind && a <= end && line <= b && !inner(a, b))
-                };
-                if let Some(kind) = ["task", "work"].into_iter().find(|k| hit(*k)) {
-                    map.insert("changed".into(), kind.into());
+    let mut marks = Marks::new();
+    for (file, spans) in all {
+        let Some(ranges) = changes.get(&file) else {
+            continue;
+        };
+        let by_span = marks.entry(file).or_default();
+        for kind in ["work", "task"] {
+            let ranges: Vec<_> = ranges
+                .iter()
+                .filter_map(|&(a, b, k)| (k == kind).then_some((a, b)))
+                .collect();
+            if !ranges.is_empty() {
+                for hit in touched_spans(&spans, &ranges).0 {
+                    by_span.insert(hit, kind);
                 }
             }
-            map.values_mut().for_each(|v| mark_among(v, changes, all));
+        }
+    }
+    mark_among(value, &marks);
+}
+
+fn mark_among(value: &mut Value, marks: &Marks) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| mark_among(v, marks)),
+        Value::Object(map) => {
+            if let Some((file, range)) = span(map)
+                && let Some(&kind) = marks.get(file).and_then(|m| m.get(&range))
+            {
+                map.insert("changed".into(), kind.into());
+            }
+            map.values_mut().for_each(|v| mark_among(v, marks));
         }
         _ => {}
     }

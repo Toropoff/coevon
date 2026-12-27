@@ -174,7 +174,7 @@ extension Entry {
         guard let u = update, app.isOnMap else { return out }
         let now = version(u, isOn)
         if let problem = u.problem, !problem.isEmpty {
-            let drop = Kit.ghost("xmark", tr("mapupdate-drop")) { app.send("leaveUpdate", ["keys": []]) }
+            let drop = Kit.ghost("xmark", tr("mapupdate-drop")) { app.send("leaveUpdate", ["keys": [], "revision": JSON(u.revision)]) }
             out.append(note(
                 "update", now, "pencil", col(2, Kit.strong(tr("mapupdate-map-update-agent-handed")), Kit.hint(problem)),
                 wrap(drop.tipped(tr("mapupdate-delete-map-update-map")).sensitive(isOn))))
@@ -184,8 +184,8 @@ extension Entry {
                 2, Kit.strong(tr("mapupdate-agent-handed-in-map", ["count": u.items.count])),
                 Kit.hint(tr("mapupdate-look-before-deciding-which")),
                 refused.first.map { Kit.tone("warn", tr("mapupdate-be-accepted", ["count": refused.count, "refused": $0])) })
-            let take = Kit.slow(.secondary, "checkmark", tr("mapupdate-accept-all")) { await MapUpdates.decide("takeUpdate") }
-            let leave = Kit.slow(.ghost, "xmark", tr("mapupdate-drop-all")) { await MapUpdates.decide("leaveUpdate") }
+            let take = Kit.slow(.secondary, "checkmark", tr("mapupdate-accept-all")) { await MapUpdates.decide("takeUpdate", revision: u.revision) }
+            let leave = Kit.slow(.ghost, "xmark", tr("mapupdate-drop-all")) { await MapUpdates.decide("leaveUpdate", revision: u.revision) }
             out.append(note(
                 "update", now, "pencil", words,
                 wrap(
@@ -319,16 +319,19 @@ extension Entry {
         let panel = Panel(tr("mapupdate-map-update"), width: 720)
         let list = Keyed(12)
         let error = Kit.tone("warn", "").visible(false)
-        let all = Kit.slow(.primary, "checkmark", tr("mapupdate-accept-all")) { await MapUpdates.decide("takeUpdate") }
+        let all = Kit.slow(.primary, "checkmark", tr("mapupdate-accept-all")) {
+            await MapUpdates.decide("takeUpdate", revision: app.entry.updates.visibleRevision)
+        }
         var hasActed = false
     }
+    private var visibleRevision: String?
     private var shown: Open?
 
     /// Takes or leaves the changes named, or all of them.
-    static func decide(_ method: String, _ keys: [String] = []) async -> Bool {
+    static func decide(_ method: String, _ keys: [String] = [], revision: String?) async -> Bool {
         let own = app.entry.updates
         do {
-            _ = try await app.host.call(method, ["keys": JSON(keys)])
+            _ = try await app.host.call(method, ["keys": JSON(keys), "revision": JSON(revision)])
             own.shown?.hasActed = true
             own.shown?.error.isVisible = false
             return true
@@ -363,16 +366,18 @@ extension Entry {
             return app.message(tr(o.hasActed ? "mapupdate-all-map-updates-are" : "mapupdate-agent-withdrew-map-update"))
         }
         o.all.isSensitive = isOn
-        o.list.show(items.map { i in Item(i.key, version(i, isOn)) { Self.card(i, isOn) } })
+        let revision = update?.revision
+        visibleRevision = revision
+        o.list.show(items.map { i in Item(i.key, version(i, isOn, revision)) { Self.card(i, isOn, revision) } })
     }
-    private static func card(_ i: MapUpdateItem, _ isOn: Bool) -> View {
+    private static func card(_ i: MapUpdateItem, _ isOn: Bool, _ revision: String?) -> View {
         func side(_ label: String, _ lines: [String]) -> Stack {
             col(2, Kit.hint(tr(label)), lines.isEmpty ? Kit.hint(tr("mapupdate-none")) : nil, lines.map { Kit.text($0).selectable() }).grow()
         }
         let sides = row(16, side("mapupdate-before", i.before), side("mapupdate-after", i.after))
         sides.isEven = true
-        let take = Kit.slow(.secondary, "checkmark", tr("mapupdate-accept")) { await decide("takeUpdate", [i.key]) }
-        let leave = Kit.slow(.ghost, "xmark", tr("mapupdate-drop-2")) { await decide("leaveUpdate", [i.key]) }
+        let take = Kit.slow(.secondary, "checkmark", tr("mapupdate-accept")) { await decide("takeUpdate", [i.key], revision: revision) }
+        let leave = Kit.slow(.ghost, "xmark", tr("mapupdate-drop-2")) { await decide("leaveUpdate", [i.key], revision: revision) }
         let why = i.refused.flatMap { $0.isEmpty ? nil : Kit.tone("warn", $0) }
         return Kit.card(col(
             8, Kit.strong(i.title), sides, why,

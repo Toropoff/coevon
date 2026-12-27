@@ -279,12 +279,11 @@ impl Graph {
                 Kind::Link => (pal.link, thick),
                 _ => (pal.exit, 1.4),
             };
-            if r.kind == Kind::Handoff {
-                if let (Some(a), Some(b)) =
+            if r.kind == Kind::Handoff
+                && let (Some(a), Some(b)) =
                     (self.layout.stage(&r.source), self.layout.stage(&r.target))
-                {
-                    dim = self.dim_stage(&f, a).max(self.dim_stage(&f, b));
-                }
+            {
+                dim = self.dim_stage(&f, a).max(self.dim_stage(&f, b));
             }
             self.route(
                 p,
@@ -458,7 +457,7 @@ impl Graph {
                             &r.label,
                             at,
                             self.chip((11.0 * z).clamp(MIN_ID, 12.0))
-                                .wrapping(gap.min(150.0).max(44.0))
+                                .wrapping(gap.clamp(44.0, 150.0))
                                 .hanging(),
                         );
                     }
@@ -1890,7 +1889,8 @@ impl Graph {
         }
 
         let words = font(11.5);
-        let mut rows: Vec<(f64, Vec<(String, Sign, f64)>)> = Vec::new();
+        type LegendRow = (f64, Vec<(String, Sign, f64)>);
+        let mut rows: Vec<LegendRow> = Vec::new();
         for items in [live, fixed] {
             let mut fresh = true;
             for (label, sign) in items {

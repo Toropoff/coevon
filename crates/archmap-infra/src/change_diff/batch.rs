@@ -116,6 +116,7 @@ fn read_hunks(
             "-c",
             "core.quotePath=false",
             "diff",
+            "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
@@ -126,6 +127,7 @@ fn read_hunks(
             "--src-prefix=p/",
             "--dst-prefix=p/",
             "--unified=0",
+            "--inter-hunk-context=0",
             rev,
             "--",
         ],
@@ -185,6 +187,7 @@ pub(super) fn changes(
         repo,
         &[
             "diff",
+            "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",

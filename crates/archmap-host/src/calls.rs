@@ -158,6 +158,7 @@ pub enum Call {
     },
     TeamRunTodos {
         order: Option<String>,
+        revision: Option<String>,
         expected_config: Option<archmap_runtime::team::config::Config>,
     },
     TeamStop {
@@ -180,6 +181,8 @@ pub enum Call {
         run: String,
     },
     // Project
+    /// A window must know whether pending edits reached disk before it closes.
+    SavePreferences {},
     OpenProject {
         map: PathBuf,
         repo: Option<PathBuf>,
@@ -202,11 +205,15 @@ pub enum Call {
     TakeUpdate {
         #[serde(default)]
         keys: Vec<String>,
+        #[serde(default)]
+        revision: Option<String>,
     },
     /// Leaves these items of the map update out (with none named, the whole update).
     LeaveUpdate {
         #[serde(default)]
         keys: Vec<String>,
+        #[serde(default)]
+        revision: Option<String>,
     },
     /// The order that asks any agent to improve the open map and hand the update in beside it.
     ImproveOrder {},
@@ -272,9 +279,13 @@ pub enum Call {
         map: String,
     },
     /// Undoes the last change made while putting the new project together (adding a step, saying how it is used).
-    AssemblyUndo {},
+    AssemblyUndo {
+        map: Option<PathBuf>,
+    },
     /// Does the last undone change again.
-    AssemblyRedo {},
+    AssemblyRedo {
+        map: Option<PathBuf>,
+    },
     /// What a step would take along: of the open project (from the code already read), or of another repository of
     /// the group (read in the background; the answer comes on the takePreview view).
     TakePreview {
@@ -324,6 +335,8 @@ pub enum Call {
     /// An order was copied for an agent: the files it covers, so changes can be told in or out of it.
     OrderScope {
         files: Vec<String>,
+        #[serde(default)]
+        revision: Option<String>,
         #[serde(default)]
         label: String,
     },
@@ -376,6 +389,8 @@ pub enum Call {
     /// Change notes written in the window, and approved map differences.
     AddBaskets {
         items: Vec<Basket>,
+        project_key: Option<PathBuf>,
+        revision: Option<String>,
     },
     CheckTodo {
         key: String,
@@ -396,10 +411,13 @@ pub enum Call {
     RemoveTodo {
         key: String,
     },
-    CopyTodos {},
+    CopyTodos {
+        revision: Option<String>,
+    },
     // Dispatch review
     PrepareReview {
         proposal: Option<usize>,
+        revision: Option<String>,
     },
     PrepareTrial(crate::dispatch::Trial),
     CloseReview {},
@@ -480,8 +498,19 @@ pub enum Call {
         effort: Option<String>,
         history: Option<bool>,
     },
+    AskAbout {
+        project_key: PathBuf,
+        revision: String,
+        mode: chat::Mode,
+        steps: Vec<String>,
+        text: Option<String>,
+        file: Option<String>,
+    },
     ChatDraft {
         text: String,
+        project_key: Option<PathBuf>,
+        #[serde(default)]
+        flush: bool,
     },
     ChatContext {
         add_step: Option<String>,
@@ -495,6 +524,7 @@ pub enum Call {
     SendChat {
         mode: chat::Mode,
         text: String,
+        project_key: Option<PathBuf>,
         #[serde(default)]
         allow_secrets: bool,
     },
@@ -563,6 +593,10 @@ impl Call {
                 | Call::SaveRoles { .. }
                 | Call::RunTask { .. }
                 | Call::ImportWork { .. }
+                | Call::AskAbout {
+                    mode: chat::Mode::Business,
+                    ..
+                }
                 | Call::SendChat {
                     mode: chat::Mode::Business,
                     ..
@@ -571,8 +605,9 @@ impl Call {
     }
 }
 
-fn todo<'a>(todos: &'a mut [Todo], key: &str) -> Result<(usize, &'a mut Todo), String> {
-    let index = view::todo_keys(todos)
+fn todo<'a>(session: &'a mut crate::Session, key: &str) -> Result<(usize, &'a mut Todo), String> {
+    let todos = &mut session.prefs.todos;
+    let index = view::todo_keys(todos, session.project.as_ref())
         .iter()
         .position(|known| known == key)
         .ok_or(say("calls-do-item-has-changed", &[]))?;
@@ -593,6 +628,17 @@ fn ensure_current_review(
 }
 
 impl crate::Session {
+    fn check_project(&self, expected: Option<PathBuf>) -> Result<(), String> {
+        let p = self
+            .project
+            .as_ref()
+            .ok_or_else(|| say("panels-open-map-first", &[]))?;
+        if expected.is_some_and(|key| key != p.key) {
+            return Err(say("engine-map-switched", &[]));
+        }
+        Ok(())
+    }
+
     pub fn call(&mut self, call: Call) -> Result<Value, String> {
         if call.starts_team_work() {
             self.extensions.refresh();
@@ -619,6 +665,7 @@ impl crate::Session {
             Call::TeamRun { brief } => return self.team.start(brief, None, &self.wake),
             Call::TeamRunTodos {
                 order,
+                revision,
                 expected_config,
             } => {
                 if !self.prefs.todos.iter().any(|t| t.checked) {
@@ -626,6 +673,7 @@ impl crate::Session {
                 }
                 // The native map already renders BasketText. It can supply that exact
                 // copy along with its map excerpts; plan items use the host copy path.
+                self.confirm_orders(revision.as_deref())?;
                 let project = self.project.as_ref().ok_or("TEAM_PROJECT_REQUIRED")?;
                 let brief =
                     order.unwrap_or_else(|| crate::team::todo_brief(project, &self.prefs.todos));
@@ -675,7 +723,8 @@ impl crate::Session {
                 }
                 self.decision_evidence.replace_overlay(&overlay);
             }
-            Call::OpenProject { map, repo } => self.open_project(&map, repo.as_deref())?,
+            Call::SavePreferences {} => self.save_preferences()?,
+            Call::OpenProject { map, repo } => self.open_project(&map, repo.as_deref(), true)?,
             Call::CreateMap {
                 repo,
                 map,
@@ -700,7 +749,7 @@ impl crate::Session {
                     }
                     Some(p) if p.doc.nodes().next().is_some() => {
                         let path = p.path.clone();
-                        self.use_project(p, &path);
+                        self.use_project(p, &path, false)?;
                         return Ok(crate::creating::reply(&ws, json!({"opened": true})));
                     }
                     other => other,
@@ -711,7 +760,10 @@ impl crate::Session {
                 let (place, destination) = if let Some(p) = kept {
                     (
                         project::maps::redraw_place(&p)?,
-                        Destination::PickedEmpty(p.key),
+                        Destination::PickedEmpty {
+                            key: p.key,
+                            revision: p.revision,
+                        },
                     )
                 } else {
                     (
@@ -751,6 +803,7 @@ impl crate::Session {
                     target,
                     crate::creating::Destination::RedrawOpen {
                         key: p.key.clone(),
+                        revision: p.revision.clone(),
                         repo: p.repo.clone(),
                     },
                     aside,
@@ -807,11 +860,7 @@ impl crate::Session {
                     .repos
                     .place_of(&repo)
                     .ok_or(say("calls-repository-isn-t-in", &[]))?;
-                self.assembly_history.before(
-                    std::path::Path::new(&map),
-                    say("calls-added-from", &[("repo", &repo), ("step", &step)]),
-                );
-                let id = crate::assembly::add_step(
+                let (id, edit) = crate::assembly::add_step(
                     std::path::Path::new(&map),
                     &repo,
                     &dir,
@@ -820,6 +869,10 @@ impl crate::Session {
                     stage.as_deref(),
                     &crate::project::settings_path(),
                 )?;
+                self.assembly_history.record(
+                    edit,
+                    say("calls-added-from", &[("repo", &repo), ("step", &step)]),
+                );
                 let mut reply = crate::assembly::warnings(std::path::Path::new(&map), &id);
                 reply["id"] = id.into();
                 return Ok(reply);
@@ -832,33 +885,27 @@ impl crate::Session {
                 remove,
                 drop,
             } => {
-                self.assembly_history.before(
-                    std::path::Path::new(&map),
-                    say("calls-changed-how-used", &[("step", &step)]),
-                );
-                crate::assembly::set_plan(
+                let edit = crate::assembly::set_plan(
                     std::path::Path::new(&map),
                     &step,
                     &how,
                     &add,
                     &remove,
                     &drop,
-                )?
+                )?;
+                self.assembly_history
+                    .record(edit, say("calls-changed-how-used", &[("step", &step)]));
             }
             Call::AssemblyProgress { map } => {
                 let path = std::path::Path::new(&map);
-                let mut view = crate::assembly::progress(path)?;
-                let (undo, redo) = self.assembly_history.can(path);
-                view["canUndo"] = undo.into();
-                view["canRedo"] = redo.into();
-                return Ok(view);
+                return crate::assembly::progress(path, &self.assembly_history);
             }
-            Call::AssemblyUndo {} => {
-                let label = self.assembly_history.undo()?;
+            Call::AssemblyUndo { map } => {
+                let label = self.assembly_history.undo(map.as_deref())?;
                 return Ok(json!({"undone": label}));
             }
-            Call::AssemblyRedo {} => {
-                let label = self.assembly_history.redo()?;
+            Call::AssemblyRedo { map } => {
+                let label = self.assembly_history.redo(map.as_deref())?;
                 return Ok(json!({"redone": label}));
             }
             Call::TakePreview { repo, step } => {
@@ -918,10 +965,18 @@ impl crate::Session {
                     .clone();
                 self.repos.seen_pulled(&repo);
             }
-            Call::OrderScope { files, label } => {
-                self.project
+            Call::OrderScope {
+                files,
+                label,
+                revision,
+            } => {
+                let project = self
+                    .project
                     .as_ref()
                     .ok_or(say("panels-open-map-first", &[]))?;
+                if let Some(revision) = revision {
+                    crate::assembly::verify_order(&project.path, &revision)?;
+                }
                 let at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
@@ -939,20 +994,20 @@ impl crate::Session {
             Call::CancelCreateMap { asked } => {
                 self.creating.cancel(asked);
             }
-            Call::TakeUpdate { keys } => {
+            Call::TakeUpdate { keys, revision } => {
                 let p = self
                     .project
                     .as_ref()
                     .ok_or(say("panels-open-map-first", &[]))?;
-                self.updates.take(p, &keys)?;
+                self.updates.take(p, &keys, revision.as_deref())?;
                 crate::map_watch::reload(self)?;
             }
-            Call::LeaveUpdate { keys } => {
+            Call::LeaveUpdate { keys, revision } => {
                 let p = self
                     .project
                     .as_ref()
                     .ok_or(say("panels-open-map-first", &[]))?;
-                self.updates.leave(p, &keys);
+                self.updates.leave(p, &keys, revision.as_deref())?;
             }
             Call::ImproveOrder {} => {
                 let p = self
@@ -1092,17 +1147,46 @@ impl crate::Session {
             }
 
             Call::AddTodos { steps } => self.add_todos(&steps),
-            Call::AddBaskets { items } => self.add_baskets(items)?,
+            Call::AddBaskets {
+                items,
+                project_key,
+                revision,
+            } => {
+                self.check_project(project_key)?;
+                if let Some(expected) = revision
+                    && self.project.as_ref().is_none_or(|p| p.revision != expected)
+                {
+                    return Err(say("guide-stale", &[]));
+                }
+                self.add_baskets(items)?;
+            }
             Call::CheckTodo { key, on } => {
-                todo(&mut self.prefs.todos, &key)?.1.checked = on;
+                todo(self, &key)?.1.checked = on;
                 self.persist();
             }
             Call::EditTodo { key, note } => {
-                todo(&mut self.prefs.todos, &key)?.1.rewrite(note)?;
+                let target = if key.starts_with("note-") {
+                    let p = self
+                        .project
+                        .as_ref()
+                        .ok_or_else(|| say("panels-open-map-first", &[]))?;
+                    let mut rows = self
+                        .prefs
+                        .todos
+                        .iter_mut()
+                        .filter(|t| view::note_key(t, p).as_ref() == Some(&key));
+                    let Some(row) = rows.next().filter(|_| rows.next().is_none()) else {
+                        return Err(say("calls-do-item-has-changed", &[]));
+                    };
+                    row
+                } else {
+                    todo(self, &key)?.1
+                };
+                target.rewrite(note)?;
                 self.persist();
             }
             Call::TodoFiles { key, files } => {
-                let (_, item) = todo(&mut self.prefs.todos, &key)?;
+                let (_, item) = todo(self, &key)?;
                 item.work
                     .as_mut()
                     .ok_or(say("calls-only-items-business-plan", &[]))?
@@ -1110,7 +1194,7 @@ impl crate::Session {
                 self.persist();
             }
             Call::MoveTodo { key, up } => {
-                let (index, _) = todo(&mut self.prefs.todos, &key)?;
+                let (index, _) = todo(self, &key)?;
                 let other = if up {
                     index.checked_sub(1)
                 } else {
@@ -1122,15 +1206,21 @@ impl crate::Session {
                 }
             }
             Call::RemoveTodo { key } => {
-                let (index, _) = todo(&mut self.prefs.todos, &key)?;
+                let (index, _) = todo(self, &key)?;
                 self.prefs.todos.remove(index);
                 self.persist();
             }
-            Call::CopyTodos {} => {
+            Call::CopyTodos { revision } => {
+                if self.project.is_some() {
+                    self.confirm_orders(revision.as_deref())?;
+                }
                 return Ok(crate::team::copy_todos(&self.prefs.todos).into());
             }
 
-            Call::PrepareReview { proposal } => {
+            Call::PrepareReview { proposal, revision } => {
+                if proposal.is_none() {
+                    self.confirm_orders(revision.as_deref())?;
+                }
                 let p = self
                     .project
                     .as_ref()
@@ -1256,6 +1346,7 @@ impl crate::Session {
                 review.require_test(&role, name)?;
             }
             Call::CheckReview {} => {
+                self.confirm_review_selection()?;
                 let review = self
                     .review
                     .as_ref()
@@ -1263,6 +1354,7 @@ impl crate::Session {
                 self.checks.start(review, false, self.wake.clone())?;
             }
             Call::FreezeReview { revision } => {
+                self.confirm_review_selection()?;
                 let review = self
                     .review
                     .as_ref()
@@ -1286,6 +1378,7 @@ impl crate::Session {
                     .as_ref()
                     .ok_or(say("panels-open-map-first", &[]))?;
                 self.prefs.roles = roles::save(p, &self.prefs, values, saved)?;
+                self.roles_saved();
                 // A prepared review still holds the old choices.
                 self.review = None;
                 self.notice = say("calls-project-s-roles-are", &[]);
@@ -1334,16 +1427,16 @@ impl crate::Session {
                 effort,
                 history,
             } => {
-                if let Some(mode) = mode {
-                    self.chat.mode = mode;
-                    self.chat.page = 0;
-                }
                 if let Some(provider) = provider {
                     if !matches!(provider.as_str(), "codex" | "claude" | "gemini") {
                         return Err(say("calls-choose-codex-claude-or", &[]));
                     }
                     self.prefs.chat.select_provider(&provider);
                     chat::refresh_context(self);
+                }
+                if let Some(mode) = mode {
+                    self.chat.mode = mode;
+                    self.chat.page = 0;
                 }
                 if let Some(model) = model {
                     self.prefs.chat.model = model;
@@ -1357,10 +1450,36 @@ impl crate::Session {
                 }
                 self.persist();
             }
-            Call::ChatDraft { text } => {
-                self.prefs.chat.draft = text;
+            Call::AskAbout {
+                project_key,
+                revision,
+                mode,
+                steps,
+                text,
+                file,
+            } => {
+                self.check_project(Some(project_key))?;
+                if self.project.as_ref().is_none_or(|p| p.revision != revision) {
+                    return Err(say("guide-stale", &[]));
+                }
+                chat::ask_about(self, mode, steps, text, file)?;
+            }
+            Call::ChatDraft {
+                text,
+                project_key,
+                flush,
+            } => {
+                self.check_project(project_key)?;
+                if self.prefs.chat.draft != text {
+                    self.prefs.chat.draft = text;
+                    self.persist();
+                }
                 chat::refresh_context(self);
-                self.persist();
+                // Native debounced writes need a durable acknowledgement. Older
+                // callers still use the timer or an explicit savePreferences.
+                if flush {
+                    self.save_preferences()?;
+                }
             }
             Call::ChatContext {
                 add_step,
@@ -1372,24 +1491,29 @@ impl crate::Session {
                     .project
                     .as_ref()
                     .ok_or(say("panels-open-map-first", &[]))?;
-                let context = &mut self.prefs.chat;
-                if let Some(id) = add_step {
-                    if !p.details.contains_key(&id) {
-                        return Err(say("calls-step-no-longer-on", &[]));
-                    }
-                    if !context.steps.contains(&id) {
-                        context.steps.push(id);
-                    }
+                if let Some(id) = &add_step
+                    && !p.details.contains_key(id)
+                {
+                    return Err(say("calls-step-no-longer-on", &[]));
                 }
+                let add_file = add_file.map(|name| name.trim().trim_start_matches('@').to_owned());
+                if let Some(name) = &add_file {
+                    chat::attachment(&p.repo, name)?;
+                }
+                if let Some(id) = add_step
+                    && !self.prefs.chat.steps.contains(&id)
+                {
+                    self.prefs.begin_selection(&id);
+                    self.prefs.chat.steps.push(id);
+                }
+                let context = &mut self.prefs.chat;
                 if let Some(id) = remove_step {
                     context.steps.retain(|known| *known != id);
                 }
-                if let Some(name) = add_file {
-                    let name = name.trim().trim_start_matches('@').to_owned();
-                    chat::attachment(&p.repo, &name)?;
-                    if !context.files.contains(&name) {
-                        context.files.push(name);
-                    }
+                if let Some(name) = add_file
+                    && !context.files.contains(&name)
+                {
+                    context.files.push(name);
                 }
                 if let Some(name) = remove_file {
                     context.files.retain(|known| *known != name);
@@ -1401,9 +1525,13 @@ impl crate::Session {
             Call::SendChat {
                 mode,
                 text,
+                project_key,
                 allow_secrets,
-            } => chat::send(self, mode, &text, allow_secrets)?,
-            Call::StopChat {} => self.chat.stop(),
+            } => {
+                self.check_project(project_key)?;
+                chat::send(self, mode, &text, allow_secrets)?;
+            }
+            Call::StopChat {} => chat::stop_current(self),
             Call::NewChat {} => chat::new_conversation(self),
             Call::RefreshModels {} => {
                 let provider = self.prefs.chat.provider.clone();

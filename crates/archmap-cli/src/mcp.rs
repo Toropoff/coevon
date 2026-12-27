@@ -310,6 +310,8 @@ fn invoke(
             Ok(archmap_infra::python_json(&map))
         }
         "impact" => impact(
+            path,
+            &bytes,
             &doc,
             &ws,
             ids,
@@ -510,7 +512,7 @@ fn changes_now(
         ),
         Some(_) => return Err("scope 需要文字列表".into()),
     };
-    let ranges = changes::uncommitted(&ws.repo);
+    let ranges = changes::try_uncommitted(&ws.repo)?;
     let index = code_index(ws, code)?;
     let found = changes::by_step(doc, &root, index, &ranges)?;
     let inside = |file: &str| scope.as_ref().map(|s| s.contains(file));

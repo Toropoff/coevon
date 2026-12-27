@@ -269,41 +269,92 @@ pub fn mutate(
     edit(&mut doc)?;
     let mut bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    let mut temp =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or(say("map-edit-map-path-has-no", &[]))?)
-            .map_err(|e| e.to_string())?;
-    temp.write_all(&bytes)
-        .and_then(|_| temp.as_file().sync_all())
-        .map_err(|e: io::Error| e.to_string())?;
+    save(&path, &original, &bytes, || before_save(&doc))?;
+    revision(&path, &bytes)
+}
+
+/// Restore the exact bytes saved by an editor, including formatting. Only
+/// return the displaced contents for redo once the replacement succeeded.
+pub fn restore_snapshot(path: &Path, expected: &str, saved: &[u8]) -> Result<Vec<u8>, String> {
+    replace_snapshot_checked(path, expected, saved, |_| Ok(()))
+}
+
+/// Check an exact version before replacing even a non-JSON document. The
+/// caller may validate side files or back up the original under the lock.
+pub fn replace_snapshot_checked(
+    path: &Path,
+    expected: &str,
+    saved: &[u8],
+    before_save: impl FnOnce(&[u8]) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+    check_scope(&path, None)?;
+    let _lock = guard(&path)?;
+    let current = fs::read(&path).map_err(|e| e.to_string())?;
+    if revision(&path, &current)? != expected {
+        return Err(say("map-edit-map-was-switched-or", &[]));
+    }
+    save(&path, &current, saved, || before_save(&current))?;
+    Ok(current)
+}
+
+fn save(
+    path: &Path,
+    original: &[u8],
+    bytes: &[u8],
+    before_save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let unchanged = || {
-        if fs::read(&path).map_err(|e| e.to_string())? != original {
+        if fs::read(path).map_err(|e| e.to_string())? != original {
             return Err(say("map-edit-map-changed-while-editing", &[]));
         }
         Ok(())
     };
+    if original == bytes {
+        unchanged()?;
+        before_save()?;
+        return unchanged();
+    }
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(say("map-edit-map-path-has-no", &[]))?)
+            .map_err(|e| e.to_string())?;
+    temp.write_all(bytes)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|e: io::Error| e.to_string())?;
     unchanged()?;
-    before_save(&doc)?;
-    replace_checked(temp, &path, unchanged)?;
-    revision(&path, &bytes)
+    before_save()?;
+    replace_checked(temp, path, unchanged)
 }
 
 /// Windows can reject an atomic replacement while even a read-only handle
 /// is open. Retry only the rename and its precondition, never the edit or the
 /// receipt. Keep the original in place on conflicts and persistent failures.
 pub fn replace_checked(
-    mut temp: tempfile::NamedTempFile,
+    temp: tempfile::NamedTempFile,
     path: &Path,
     mut unchanged: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
+    persist_checked(temp, path, || unchanged().map_err(io::Error::other)).map_err(|e| e.to_string())
+}
+
+/// Revalidate the input immediately before each replacement. Keep typed
+/// errors, in particular a preference conflict, intact for the caller.
+pub fn persist_checked(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+    mut unchanged: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let mut delays = [5, 10, 20, 40, 80, 120, 200].into_iter();
     loop {
         unchanged()?;
         let Err(failure) = temp.persist(path) else {
             return Ok(());
         };
-        let busy = cfg!(windows) && matches!(failure.error.raw_os_error(), Some(5 | 32 | 33));
+        // A mapped file can also be held briefly by a concurrent Git diff.
+        let busy =
+            cfg!(windows) && matches!(failure.error.raw_os_error(), Some(5 | 32 | 33 | 1224));
         let Some(ms) = delays.next().filter(|_| busy) else {
-            return Err(failure.error.to_string());
+            return Err(failure.error);
         };
         temp = failure.file;
         thread::sleep(Duration::from_millis(ms));

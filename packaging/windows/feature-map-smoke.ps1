@@ -1,8 +1,10 @@
 #Requires -Version 7.4
 # Exercise a published, unpackaged WinUI build. No installation, personal configuration,
 # model call or user checkout. Leave the isolated fixture and screenshot for inspection.
-param([Parameter(Mandatory)][string]$Desktop)
+param([Parameter(Mandatory)][string]$Desktop, [ValidateRange(1, 12)][int]$TimeoutScale = 1)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/verify-preview.ps1"
+. "$PSScriptRoot/fixture-window.ps1"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $exe = (Resolve-Path -LiteralPath $Desktop).Path
 foreach ($binary in 'coevon-desktop.exe', 'coevon.exe', 'coevon-host.exe') {
@@ -43,7 +45,7 @@ $doc = @{
 [void][IO.Directory]::CreateDirectory("$work\codex")
 $profileSettings = @{
     CODEX_HOME = "$work\codex"
-    ARCHMAP_LANGUAGE = 'zh-CN'; ARCHMAP_SHOT_DELAY = '18000'
+    ARCHMAP_LANGUAGE = 'zh-CN'; ARCHMAP_SHOT_DELAY = (18000 * $TimeoutScale).ToString()
     ARCHMAP_DESKTOP_STATE = "$work\state\workspace.json"; ARCHMAP_DATA_DIR = "$work\data"
     ARCHMAP_TASK_ROOT = "$work\tasks"; ARCHMAP_ACTIVITY_ROOT = "$work\activity"
     ARCHMAP_LEGACY_DATA_DIR = "$work\legacy"; ARCHMAP_CLI = $null; ARCHMAP_HOST = $null
@@ -53,7 +55,7 @@ $ae = [System.Windows.Automation.AutomationElement]
 $desc = [System.Windows.Automation.TreeScope]::Descendants
 $toggle = [System.Windows.Automation.TogglePattern]::Pattern
 $invoke = [System.Windows.Automation.InvokePattern]::Pattern
-$until = [DateTime]::UtcNow.AddSeconds(17)
+$until = [DateTime]::UtcNow.AddSeconds(18 * $TimeoutScale - 1)
 function Wait-GuideElement([string]$Id, [bool]$Enabled = $false) {
     $condition = [System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty, $Id)
     do {
@@ -110,13 +112,8 @@ function Start-GuideWindow([string]$MapPath, [string]$Capture, [switch]$Diagnose
     $arguments = @('--map', """$MapPath""", '--repo', """$repo""", '--shot', """$Capture""", '--size', '1440x900')
     if ($Diagnose) { $arguments += '--view', 'diagnose' }
     $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -Environment $profileSettings -ArgumentList $arguments
-    do {
-        $app.Refresh()
-        if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 100
-    } while (!$app.HasExited -and [DateTime]::UtcNow -lt $until)
-    if ($app.HasExited -or $app.MainWindowHandle -eq [IntPtr]::Zero -or $app.Path -ne $exe) { throw "Missing window for $work" }
-    $window = $ae::FromHandle($app.MainWindowHandle)
+    $handle = Wait-CoevonWindow $app $exe $until
+    $window = $ae::FromHandle($handle)
     if ($window.Current.ProcessId -ne $app.Id) { throw 'Unexpected window owner' }
     return $app, $window
 }
@@ -241,7 +238,21 @@ $homeTab = Wait-GuideElement 'GuideHome'
 $selection = $homeTab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
 while ($selection.Current.IsSelected -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
 if ($selection.Current.IsSelected) { throw 'Details did not enter the expert view' }
-if (!$app.WaitForExit(25000) -or $app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $shot)) { throw "Preview failed in $work" }
+# Do not rely on the window still being frontmost when capture runs.
+$pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+$pattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized)
+if (!$app.WaitForExit(18000 * $TimeoutScale + 7000) -or $app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $shot)) { throw "Preview failed in $work" }
+Assert-CoevonPreview $shot
+
+# The properties pane and the change order must target the step the person
+# inspected, even if the map originally opened on another step.
+$remembered = @(Get-ChildItem -LiteralPath "$work\state\window\maps" -File -Filter '*.json')
+if ($remembered.Count -ne 1) { throw "Missing unique selection for the first map in $work" }
+$selected = Get-Content -LiteralPath $remembered[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($selected.view -ne 'graph' -or @($selected.sel).Count -ne 1 -or $selected.sel[0] -ne 'orders') {
+    throw "Details target mismatch. Expected orders, got $($selected.sel) in $work"
+}
+"PASS inspected step and change order target agree on orders"
 
 # With only two file anchors the check can finish before Root.Loaded.
 # Its dialog must appear without a click.
@@ -250,8 +261,9 @@ $direct = Join-Path $work 'check.png'
 $doc.stages = @($doc.stages[0])
 $doc.stages[0].nodes = @($nodes[1], $nodes[2])
 [IO.File]::WriteAllText($quick, (ConvertTo-Json $doc -Depth 8))
-$profileSettings.ARCHMAP_SHOT_DELAY = '8000'
-$until = [DateTime]::UtcNow.AddSeconds(9)
+$profileSettings.ARCHMAP_LAYOUT_PROBE = "$work/diagnostic-layout"
+$profileSettings.ARCHMAP_SHOT_DELAY = (8000 * $TimeoutScale).ToString()
+$until = [DateTime]::UtcNow.AddSeconds(8 * $TimeoutScale + 1)
 $app, $window = Start-GuideWindow $quick $direct -Diagnose
 $null = Wait-GuideElement 'GuideDiagnosticSearch' $true
 $null = Wait-GuideCheck 'POST /api/orders'
@@ -264,7 +276,10 @@ if ($text.Current.Value.Length -ne 0) { throw 'Trace text was not cleared' }
 if ((Wait-GuideElement 'GuideTraceLocation-1').Current.Name -notmatch 'api/orders\.py · 2') { throw 'Wrong project location' }
 (Wait-GuideElement 'GuideTraceBack' $true).GetCurrentPattern($invoke).Invoke()
 $null = Wait-GuideCheck 'POST /api/orders'
-if (!$app.WaitForExit(18000) -or $app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $direct)) { throw "Startup check failed in $work" }
+$titleBounds = Wait-CoevonPopupTitle $app "$work/diagnostic-layout/layout.json" '项目自检' (8000 * $TimeoutScale + 10000)
+if ($app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $direct)) { throw "Startup check failed in $work" }
+Assert-CoevonPreview $direct
+Assert-CoevonPopup $direct $titleBounds
 foreach ($file in $files.Keys) {
     if ([IO.File]::ReadAllText((Join-Path $repo $file)) -cne $files[$file]) { throw "Source changed: $file" }
 }

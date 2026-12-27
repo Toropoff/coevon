@@ -72,26 +72,28 @@ fn pressed(key: gdk::Key, code: u32, state: gdk::ModifierType) -> bool {
             return true;
         }
     }
-    if alt && !ctrl {
-        if let Some(n) = digit(key, code).filter(|n| *n <= 6 && open) {
-            return match a.view.get() {
-                "todo" => a.pages().todo.toggle(n - 1),
-                "tasks" => a.pages().tasks.toggle(n - 1),
-                _ => a.pages().details.toggle(n - 1),
-            };
-        }
+    if alt
+        && !ctrl
+        && let Some(n) = digit(key, code).filter(|n| *n <= 6 && open)
+    {
+        return match a.view.get() {
+            "todo" => a.pages().todo.toggle(n - 1),
+            "tasks" => a.pages().tasks.toggle(n - 1),
+            _ => a.pages().details.toggle(n - 1),
+        };
     }
-    if ctrl && !alt {
-        if let Some(n) = digit(key, code) {
-            if shift {
-                return group::open_nth(n - 1);
-            }
-            let views = a.views();
-            if let Some(v) = views.get(n - 1).filter(|_| open) {
-                a.go_to(v);
-            }
-            return n <= 7;
+    if ctrl
+        && !alt
+        && let Some(n) = digit(key, code)
+    {
+        if shift {
+            return group::open_nth(n - 1);
         }
+        let views = a.views();
+        if let Some(v) = views.get(n - 1).filter(|_| open) {
+            a.go_to(v);
+        }
+        return n <= 7;
     }
     match key {
         Key::f if ctrl && shift => {
@@ -201,11 +203,11 @@ fn pressed(key: gdk::Key, code: u32, state: gdk::ModifierType) -> bool {
         if a.pages().graph.key(key, shift, ctrl) {
             return true;
         }
-        if key == Key::Menu || shift && key == Key::F10 {
-            if let Some(f) = focus {
-                a.pages().graph.menu_in_middle(&f);
-                return true;
-            }
+        if (key == Key::Menu || shift && key == Key::F10)
+            && let Some(f) = focus
+        {
+            a.pages().graph.menu_in_middle(&f);
+            return true;
         }
     }
     false

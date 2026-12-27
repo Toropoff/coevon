@@ -44,6 +44,13 @@ fn fixture() -> (tempfile::TempDir, TaskHost) {
 fn fixture_with(
     configure: impl FnOnce(&mut Plan, &mut BTreeMap<String, StageInput>),
 ) -> (tempfile::TempDir, TaskHost) {
+    fixture_with_files(&[], configure)
+}
+
+fn fixture_with_files(
+    tracked: &[&str],
+    configure: impl FnOnce(&mut Plan, &mut BTreeMap<String, StageInput>),
+) -> (tempfile::TempDir, TaskHost) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("project");
     let storage = tmp.path().join("runs");
@@ -53,6 +60,10 @@ fn fixture_with(
     fs::write(&map,r#"{"schema":2,"project":"Fixture","stages":[{"id":"A","name":"Fixture","nodes":[{"id":"A1","title":"Fixture","what":"Read fixture","code":["docs/arch-map.json"]}]}]}"#).unwrap();
     git_cmd(&repo, &["init", "-q", "-b", "test-target"]);
     git_cmd(&repo, &["add", "docs/arch-map.json"]);
+    for name in tracked {
+        fs::write(repo.join(name), "original").unwrap();
+        git_cmd(&repo, &["add", "--", name]);
+    }
     git_cmd(
         &repo,
         &[
@@ -139,6 +150,175 @@ fn delivery(host: &TaskHost, write_file: &str) -> Result<(), String> {
 }
 fn verdict() -> String {
     r#"{"passed":true,"reason":"reviewed the artifact","steps":[{"id":"A1","passed":true,"reason":"observed fixture output"}]}"#.into()
+}
+
+#[test]
+fn restoring_bytes_does_not_allow_a_task_to_move_the_frozen_branch() {
+    let (_tmp, h) = fixture_with_files(&["other.txt"], |_, _| {});
+    git_cmd(&h.work.main, &["config", "user.name", "Fixture"]);
+    git_cmd(&h.work.main, &["config", "user.email", "fixture@localhost"]);
+    let result = h.implement_with("build", &AtomicBool::new(false), &mut |_, _, _| {
+        for content in ["temporary", "original"] {
+            fs::write(h.work.repo.join("other.txt"), content).unwrap();
+            git_cmd(&h.work.repo, &["commit", "-qam", "task moved HEAD"]);
+        }
+        fs::write(h.work.repo.join("delivery.txt"), "delivery").unwrap();
+        Ok("restored".into())
+    });
+    assert!(result.unwrap_err().contains("baseline changed"));
+    assert!(h.prepare_integration().is_err());
+    assert_eq!(
+        git::text(&h.work.main, &["rev-parse", "HEAD"]).unwrap(),
+        h.work.base
+    );
+}
+
+#[test]
+fn integration_preserves_an_ignored_file_created_after_confirmation() {
+    let (_tmp, h) = fixture_with(|plan, _| {
+        plan.assignments
+            .get_mut("build")
+            .unwrap()
+            .required_tests
+            .clear();
+    });
+    let main = &h.work.main;
+    git_cmd(main, &["config", "user.name", "Fixture"]);
+    git_cmd(main, &["config", "user.email", "fixture@localhost"]);
+    fs::create_dir_all(main.join(".git/info")).unwrap();
+    fs::write(main.join(".git/info/exclude"), "/delivery.txt\n").unwrap();
+    h.implement_with("build", &AtomicBool::new(false), &mut |_, _, _| {
+        fs::write(h.work.repo.join("delivery.txt"), "delivery").unwrap();
+        git_cmd(&h.work.repo, &["add", "-f", "delivery.txt"]);
+        Ok("Added tracked output".into())
+    })
+    .unwrap();
+    h.review_with("build", &[], &AtomicBool::new(false), &mut |_, _, _| {
+        Ok(verdict())
+    })
+    .unwrap();
+    h.accept().unwrap();
+    let mut form = h.prepare_integration().unwrap();
+    form.message = "Apply the reviewed file".into();
+    fs::write(main.join("delivery.txt"), "local copy").unwrap();
+    let result = h.integrate(&form).unwrap();
+    assert_eq!(
+        fs::read(main.join("delivery.txt")).unwrap(),
+        b"local copy",
+        "{result:?}"
+    );
+    assert_eq!(
+        git::text(main, &["rev-parse", "HEAD"]).unwrap(),
+        h.work.base
+    );
+    assert!(matches!(
+        result,
+        crate::integration::MergeOutcome::CommittedOnly { .. }
+    ));
+}
+
+#[test]
+fn post_commit_cannot_insert_unreviewed_history_even_with_the_same_tree() {
+    let (tmp, h) = fixture_with_files(&["other.txt"], |plan, _| {
+        plan.assignments
+            .get_mut("build")
+            .unwrap()
+            .required_tests
+            .clear();
+    });
+    git_cmd(&h.work.main, &["config", "user.name", "Fixture"]);
+    git_cmd(&h.work.main, &["config", "user.email", "fixture@localhost"]);
+    delivery(&h, "delivery.txt").unwrap();
+    h.review_with("build", &[], &AtomicBool::new(false), &mut |_, _, _| {
+        Ok(verdict())
+    })
+    .unwrap();
+    h.accept().unwrap();
+    let expected = h.work.tree_object().unwrap();
+    let mut form = h.prepare_integration().unwrap();
+    form.message = "Apply the reviewed file".into();
+    let hooks = tmp.path().join("fixture-hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-commit");
+    fs::write(&hook, b"#!/bin/sh\nset -e\nfor text in temporary original; do\n  printf %s \"$text\" >other.txt\n  git -c core.hooksPath=.unused-hooks commit -qam intermediate\ndone\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git_cmd(
+        &h.work.main,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let outcome = h.integrate(&form).unwrap();
+    assert_eq!(
+        git::text(
+            &h.work.repo,
+            &["rev-list", "--count", &format!("{}..HEAD", h.work.base)]
+        )
+        .unwrap(),
+        "3"
+    );
+    assert_eq!(
+        git::text(&h.work.repo, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+        expected
+    );
+    assert!(
+        matches!(
+            outcome,
+            crate::integration::MergeOutcome::CommittedOnly { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        git::text(&h.work.main, &["rev-parse", "HEAD"]).unwrap(),
+        h.work.base
+    );
+    assert!(h.prepare_integration().is_err());
+}
+
+#[test]
+fn an_already_staged_deletion_and_an_untracked_literal_path_merge_as_reviewed() {
+    let (_tmp, h) = fixture_with_files(&["gone.txt", "run.sh"], |plan, _| {
+        let stage = plan.assignments.get_mut("build").unwrap();
+        stage.required_tests.clear();
+        stage.files = BTreeSet::from(["gone.txt".into(), "[a] b.txt".into(), "run.sh".into()]);
+    });
+    git_cmd(&h.work.main, &["config", "core.filemode", "false"]);
+    git_cmd(&h.work.main, &["config", "user.name", "Fixture"]);
+    git_cmd(&h.work.main, &["config", "user.email", "fixture@localhost"]);
+    h.implement_with("build", &AtomicBool::new(false), &mut |_, _, _| {
+        git_cmd(&h.work.repo, &["rm", "-q", "gone.txt"]);
+        git_cmd(&h.work.repo, &["update-index", "--chmod=+x", "run.sh"]);
+        fs::write(h.work.repo.join("[a] b.txt"), "replacement").unwrap();
+        Ok("Replaced one file".into())
+    })
+    .unwrap();
+    h.review_with("build", &[], &AtomicBool::new(false), &mut |_, _, _| {
+        Ok(verdict())
+    })
+    .unwrap();
+    h.accept().unwrap();
+    let expected = h.work.tree_object().unwrap();
+    let mut form = h.prepare_integration().unwrap();
+    form.message = "Apply reviewed replacement".into();
+    let outcome = h.integrate(&form).unwrap();
+    assert!(
+        matches!(outcome, crate::integration::MergeOutcome::Merged { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        git::text(&h.work.main, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+        expected
+    );
+    assert!(!h.work.main.join("gone.txt").exists());
+    assert!(git::text(&h.work.main, &["ls-tree", "HEAD", "run.sh"])
+        .unwrap()
+        .starts_with("100755 "));
+    assert_eq!(
+        fs::read(h.work.main.join("[a] b.txt")).unwrap(),
+        b"replacement"
+    );
 }
 
 #[test]

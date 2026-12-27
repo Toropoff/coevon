@@ -59,6 +59,9 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - name: Check concurrent window state and migration
+        run: dotnet run --project tests/window_state/WindowState.csproj -c Release
+
       - name: Build WinUI 3 desktop client
         run: dotnet build win/ArchMap.csproj -c Release -r win-x64 --self-contained true
 
@@ -74,8 +77,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run self-contained Python contract tests
-        run: python -m unittest tests/test_native_queries.py -v
+      - name: Run Python contracts and check both offline viewers
+        run: |
+          node --version
+          python -m unittest tests/test_native_queries.py tests.test_contracts.HashTests -v
 
   unix:
     name: ${{ matrix.label }} (clippy, test, package, install, map, MCP)
@@ -182,8 +187,20 @@ jobs:
       - name: The feature map through the CLI and the read-only MCP server
         run: python tests/feature_map_smoke.py --cli "$PWD/target/debug/coevon"
 
+      - name: Check desktop Rust crates (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked --manifest-path desktop/core/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path desktop/gnome/Cargo.toml --all-targets -- -D warnings
+
+      - name: Exercise window state and localized messages (macOS)
+        if: runner.os == 'macOS'
+        run: swift test --package-path desktop/mac --filter 'WindowStateTests|WordsTests'
+
       - name: Test what the Mac's and Linux's windows share
-        run: cargo test --locked --manifest-path desktop/core/Cargo.toml
+        run: |
+          cargo test --locked --manifest-path desktop/core/Cargo.toml
+          cargo test --locked --manifest-path desktop/core/Cargo.toml --example trace
 
       - name: Build the release tarball
         run: |

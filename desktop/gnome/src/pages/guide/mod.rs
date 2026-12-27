@@ -134,7 +134,7 @@ impl GuidePage {
         });
         let list = col![0; &ruler, &cards.root];
         list.set_hexpand(true);
-        let both = row![20; &list];
+        let both = kit::panel_grid(&list, 20);
         let body = kit::beside(&both, &both, &side, 320, WIDTH, 760.0);
         body.set_vexpand(true);
         let scroll = body

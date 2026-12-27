@@ -15,6 +15,7 @@ public sealed class LaunchOptions
     public bool Agent;
     public string? Shot;
     public int Width = 1440, Height = 900;
+    public bool InvalidSize;
 
     public static LaunchOptions Parse(string[] args)
     {
@@ -33,7 +34,13 @@ public sealed class LaunchOptions
                 case "--shot": o.Shot = Next(); break;
                 case "--size":
                     var parts = Next().Split('x');
-                    if (parts.Length == 2 && int.TryParse(parts[0], out var w) && int.TryParse(parts[1], out var h)) (o.Width, o.Height) = (w, h);
+                    if (parts.Length == 2 && int.TryParse(parts[0], out var w) && int.TryParse(parts[1], out var h)
+                        && w > 0 && h > 0)
+                    {
+                        (o.Width, o.Height) = (w, h);
+                        o.InvalidSize = false;
+                    }
+                    else o.InvalidSize = true;
                     break;
                 default:
                     if (!args[i].StartsWith("--")) o.Map = args[i];
@@ -104,6 +111,13 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var options = LaunchOptions.Parse(Environment.GetCommandLineArgs().Skip(1).ToArray());
+        if (options.Shot is { } output && (string.IsNullOrWhiteSpace(output) || options.InvalidSize
+            || !Shot.ValidSize(options.Width, options.Height)))
+        {
+            Shot.Fail(output, new ArgumentException("Expected --shot <file> with a valid preview size (--size <width>x<height>)"));
+            Exit();
+            return;
+        }
         window = new MainWindow(options);
         window.Activate();
         // Shortcuts show the icon of the release that runs (after an install or a rollback by any launcher).

@@ -92,6 +92,7 @@ fn apply(prefs: &mut Prefs, p: &Project, v: &Value) -> io::Result<()> {
             ..Default::default()
         });
     }
+    prefs.identify_orders();
     for agent in ["codex", "gemini", "claude"] {
         let dispatch = &v[format!("{agent}_dispatch")];
         let model = v[format!("{agent}_model")]

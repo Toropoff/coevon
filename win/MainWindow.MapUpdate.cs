@@ -14,7 +14,7 @@ namespace ArchMap;
 public sealed partial class MainWindow
 {
     readonly Border updateBar = new() { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 8, 0, 0) };
-    string? updateKey;
+    string? updateKey, updateRevision;
     ContentDialog? updateDialog;
     StackPanel? updateList;
     TextBlock? updateError;
@@ -65,14 +65,14 @@ public sealed partial class MainWindow
         }
         updateBar.Visibility = Visibility.Visible;
         var refused = items.Where(i => i.Refused is { Length: > 0 }).ToList();
-        var key = KeyedStack.Version(Data?.MapPath, items.Count, update!.Problem, refused.Count, refused.FirstOrDefault()?.Refused, Host.Connected);
+        var key = KeyedStack.Version(Data?.MapPath, items.Count, update!.Revision, update.Problem, refused.Count, refused.FirstOrDefault()?.Refused, Host.Connected);
         if (key == updateKey && updateBar.Child != null) return;
         updateKey = key;
         FrameworkElement words, actions;
         if (update.Problem is { Length: > 0 } problem)
         {
             words = Kit.Column(2, Kit.Strong(Tr.T("mapupdate-map-update-agent-handed")), Kit.Hint(problem));
-            var drop = Kit.Ghost("\uE711", Tr.T("mapupdate-drop"), () => Ask("leaveUpdate", new { keys = Array.Empty<string>() }), Tr.T("mapupdate-delete-map-update-map"));
+            var drop = Kit.Ghost("\uE711", Tr.T("mapupdate-drop"), () => Ask("leaveUpdate", new { keys = Array.Empty<string>(), revision = update.Revision }), Tr.T("mapupdate-delete-map-update-map"));
             drop.IsEnabled = Host.Connected;
             actions = drop;
         }
@@ -86,8 +86,8 @@ public sealed partial class MainWindow
             var buttons = new[]
             {
                 Kit.Primary("\uE8FD", Tr.T("mapupdate-go-through-them"), OpenUpdateList),
-                Kit.Secondary("\uE73E", Tr.T("mapupdate-accept-all"), () => Decide("takeUpdate", []), Tr.T("mapupdate-accept-every-change")),
-                Kit.Ghost("\uE711", Tr.T("mapupdate-drop-all"), () => Decide("leaveUpdate", []), Tr.T("mapupdate-keep-none-them-map")),
+                Kit.Secondary("\uE73E", Tr.T("mapupdate-accept-all"), () => Decide("takeUpdate", [], update.Revision), Tr.T("mapupdate-accept-every-change")),
+                Kit.Ghost("\uE711", Tr.T("mapupdate-drop-all"), () => Decide("leaveUpdate", [], update.Revision), Tr.T("mapupdate-keep-none-them-map")),
             };
             foreach (var b in buttons.Skip(1)) b.IsEnabled = Host.Connected;
             actions = Kit.Row(8, buttons);
@@ -122,7 +122,7 @@ public sealed partial class MainWindow
         {
             // The dialog stays open while the items are taken; it closes by itself when none are left.
             args.Cancel = true;
-            _ = Decide("takeUpdate", []);
+            _ = Decide("takeUpdate", [], updateRevision);
         };
         updateDialog = dialog;
         RefreshUpdateList(Update);
@@ -133,14 +133,14 @@ public sealed partial class MainWindow
 
     /// Takes or leaves items. One at a time: a second click while one is under way does nothing. What goes wrong is said in
     /// the list when it is open, since the window's own messages are behind it.
-    async Task<bool> Decide(string method, string[] keys)
+    async Task<bool> Decide(string method, string[] keys, string? revision)
     {
         if (updateTaking) return false;
         updateTaking = true;
         if (updateDialog != null) updateDialog.IsPrimaryButtonEnabled = false;
         try
         {
-            await Host.CallAsync(method, new { keys });
+            await Host.CallAsync(method, new { keys, revision });
             updateActed = true;
             if (updateError != null) updateError.Visibility = Visibility.Collapsed;
             return true;
@@ -176,11 +176,12 @@ public sealed partial class MainWindow
             return;
         }
         updateDialog.IsPrimaryButtonEnabled = Host.Connected && !updateTaking;
+        updateRevision = update?.Revision;
         updateList.Children.Clear();
-        foreach (var item in items) updateList.Children.Add(UpdateCard(item));
+        foreach (var item in items) updateList.Children.Add(UpdateCard(item, updateRevision));
     }
 
-    FrameworkElement UpdateCard(MapUpdateItem item)
+    FrameworkElement UpdateCard(MapUpdateItem item, string? revision)
     {
         FrameworkElement Side(string label, List<string> lines)
         {
@@ -198,8 +199,8 @@ public sealed partial class MainWindow
         Grid.SetColumn(after, 1);
         sides.Children.Add(before);
         sides.Children.Add(after);
-        var take = Kit.Secondary("\uE73E", Tr.T("mapupdate-accept"), () => Decide("takeUpdate", [item.Key]), Tr.T("mapupdate-accept-2", ("title", item.Title)));
-        var leave = Kit.Ghost("\uE711", Tr.T("mapupdate-drop-2"), () => Decide("leaveUpdate", [item.Key]), Tr.T("mapupdate-drop-3", ("title", item.Title)));
+        var take = Kit.Secondary("\uE73E", Tr.T("mapupdate-accept"), () => Decide("takeUpdate", [item.Key], revision), Tr.T("mapupdate-accept-2", ("title", item.Title)));
+        var leave = Kit.Ghost("\uE711", Tr.T("mapupdate-drop-2"), () => Decide("leaveUpdate", [item.Key], revision), Tr.T("mapupdate-drop-3", ("title", item.Title)));
         take.IsEnabled = leave.IsEnabled = Host.Connected;
         var column = Kit.Column(8, Kit.Strong(item.Title), sides);
         if (item.Refused is { Length: > 0 } why) column.Children.Add(Kit.Tone("warn", why));

@@ -146,6 +146,7 @@ pub(super) fn read(source: &Path, commits: Option<usize>) -> Result<History, Str
         &[
             "--no-optional-locks",
             "status",
+            "--ignore-submodules=none",
             "--porcelain=v1",
             "--no-renames",
             "-z",
@@ -208,7 +209,10 @@ pub(super) fn read(source: &Path, commits: Option<usize>) -> Result<History, Str
                 "core.quotePath=false",
                 "--no-optional-locks",
                 "diff",
+                "--ignore-submodules=none",
+                "--submodule=short",
                 "-U0",
+                "--inter-hunk-context=0",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -226,4 +230,28 @@ pub(super) fn read(source: &Path, commits: Option<usize>) -> Result<History, Str
         }
     }
     Ok(h)
+}
+
+#[test]
+fn recent_lines_exclude_inter_hunk_display_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let run = |args: &[&str]| git::run(repo, args).unwrap();
+    run(&["init", "-q"]);
+    run(&["config", "diff.interHunkContext", "20"]);
+    let file = repo.join("source.py");
+    std::fs::write(&file, "# before\ndef kept():\n    return 1\n# before\n").unwrap();
+    run(&["add", "."]);
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    std::fs::write(&file, "# after\ndef kept():\n    return 1\n# after\n").unwrap();
+    let history = read(repo, Some(0)).unwrap();
+    assert_eq!(history.ranges["source.py"], [(1, 1), (4, 4)]);
 }

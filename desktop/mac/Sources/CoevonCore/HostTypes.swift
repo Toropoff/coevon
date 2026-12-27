@@ -10,6 +10,7 @@ public struct Labelled: Record {
     }
 }
 public struct ProjectState: Record {
+    public var identity: String { map + "\0" + repo }
     public var name: String = ""
     public var map: String = ""
     public var repo: String = ""
@@ -102,6 +103,7 @@ public struct RepoPulled: Record {
 }
 public struct AssemblyState: Record {
     public var state: String = ""
+    public var revision: String?
     public var text: String?
     public var problem: String?
     public var files: [String] = []
@@ -112,6 +114,7 @@ public struct AssemblyState: Record {
         text = json.at("text")
         problem = json.at("problem")
         files = json.at("files")
+        revision = json.at("revision")
         sourcesChanged = json.at("sources_changed")
     }
 }
@@ -385,10 +388,12 @@ public struct CreatingSummary: Record {
 public struct MapUpdateState: Record {
     public var items: [MapUpdateItem] = []
     public var problem: String?
+    public var revision: String?
     public init() {}
     public init(_ json: JSON) {
         items = json.at("items")
         problem = json.at("problem")
+        revision = json.at("revision")
     }
 }
 public struct MapUpdateItem: Record {
@@ -444,6 +449,8 @@ public struct MapTodo: Record {
     }
 }
 public struct TodoItem: Record {
+    public var targetProblem: String?
+    public var noteKey: String?
     public var key: String = ""
     public var step: String = ""
     public var title: String?
@@ -460,6 +467,8 @@ public struct TodoItem: Record {
         key = json.at("key")
         step = json.at("step")
         title = json.at("title")
+        targetProblem = json.at("target_problem")
+        noteKey = json.at("note_key")
         checked = json.at("checked")
         note = json.at("note")
         roles = json.at("roles")
@@ -480,6 +489,7 @@ public struct RoleSplit: Record {
     }
 }
 public struct TodoState: Record {
+    public var revision: String?
     public var items: [TodoItem] = []
     public var selected: Int = 0
     public var split: [RoleSplit] = []
@@ -487,6 +497,7 @@ public struct TodoState: Record {
     public var preparing: Bool = false
     public init() {}
     public init(_ json: JSON) {
+        revision = json.at("revision")
         items = json.at("items")
         selected = json.at("selected")
         split = json.at("split")
@@ -1448,6 +1459,8 @@ public struct ContextPreview: Record {
     }
 }
 public struct ChatState: Record {
+    public var projectKey: String?
+    public var busy = false
     public var mode: String = ""
     public var history: Bool = false
     public var provider: String = ""
@@ -1469,6 +1482,8 @@ public struct ChatState: Record {
     public var context: ContextPreview?
     public init() {}
     public init(_ json: JSON) {
+        projectKey = json.at("project_key")
+        busy = json.at("busy")
         mode = json.at("mode")
         history = json.at("history")
         provider = json.at("provider")

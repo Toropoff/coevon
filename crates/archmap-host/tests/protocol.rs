@@ -172,6 +172,22 @@ fn fixture_kept_map(root: &Path, repo: &Path) -> std::path::PathBuf {
         .join("arch-map.json")
 }
 
+// Publish a complete edit while another process is watching the checkout.
+// In-place truncation can fail while Windows Git has the old contents mapped.
+// Keep the original precondition on every attempt, like the production editor.
+fn publish_edit(path: &Path, bytes: impl AsRef<[u8]>) {
+    let before = fs::read(path).unwrap();
+    let mut pending = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    pending.write_all(bytes.as_ref()).unwrap();
+    pending.as_file().sync_all().unwrap();
+    archmap_infra::map_edit::persist_checked(pending, path, || {
+        assert_eq!(fs::read(path)?, before);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes.as_ref());
+}
+
 fn project(root: &Path) -> std::path::PathBuf {
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("docs")).unwrap();
@@ -270,6 +286,862 @@ fn discovered_pages_need_confirmation_and_stay_independent_after_draft_review() 
         page
     );
     assert_eq!(git(repo, &["status", "--porcelain"]), "?? src/private.py");
+}
+
+#[test]
+fn two_windows_keep_the_other_windows_todos_and_drafts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    let open = |host: &mut Host| {
+        host.call("openProject", json!({"map":map})).unwrap();
+    };
+    open(&mut first);
+    open(&mut second);
+    first.call("addTodos", json!({"steps":["A1"]})).unwrap();
+    open(&mut first); // Flush this window before the stale window saves.
+    let saved = first.state["todos"]["items"].clone();
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    second
+        .call("chatDraft", json!({"text":"keep this draft"}))
+        .unwrap();
+    open(&mut second);
+    assert_eq!(second.state["todos"]["items"], saved);
+    first.call("addTodos", json!({"steps":["A2"]})).unwrap();
+    open(&mut first);
+    let settings: Value =
+        serde_json::from_slice(&fs::read(root.join("state/workspace.json")).unwrap()).unwrap();
+    let prefs = settings.as_object().unwrap().values().next().unwrap();
+    assert_eq!(prefs["chat"]["draft"], "keep this draft");
+    assert_eq!(prefs["todos"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn another_window_cannot_review_or_confirm_an_obsolete_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut a = Host::start(&root);
+    a.call("openProject", json!({"map":map})).unwrap();
+    a.call("addTodos", json!({"steps":["A1","A2"]})).unwrap();
+    let first = a.state["todos"]["items"][0]["key"].clone();
+    let second = a.state["todos"]["items"][1]["key"].clone();
+    a.call("checkTodo", json!({"key":second,"on":false}))
+        .unwrap();
+    a.call("savePreferences", json!({})).unwrap();
+    let mut b = Host::start(&root);
+    b.call("openProject", json!({"map":map})).unwrap();
+    let old = b.state["todos"]["revision"].clone();
+    assert!(old.is_string());
+    a.call("editTodo", json!({"key":second,"note":"unselected"}))
+        .unwrap();
+    a.call("chatDraft", json!({"text":"private","flush":true}))
+        .unwrap();
+    assert_eq!(a.state["todos"]["revision"], old);
+    b.call("copyTodos", json!({"revision":old})).unwrap();
+    a.call("editTodo", json!({"key":first,"note":"updated"}))
+        .unwrap();
+    a.call("savePreferences", json!({})).unwrap();
+    assert!(b.call("prepareReview", json!({"revision":old})).is_err());
+    assert!(b.state["review"].is_null());
+    assert_eq!(b.state["todos"]["items"][0]["note"], "updated");
+    assert_eq!(b.state["todos"]["items"][1]["note"], "unselected");
+    assert_eq!(b.state["chat"]["draft"], "");
+    assert!(b.call("copyTodos", json!({"revision":old})).is_err());
+    let latest = b.state["todos"]["revision"].clone();
+    b.call("prepareReview", json!({"revision":latest})).unwrap();
+    b.until("updated review", |h| h.state["review"].is_object());
+    assert_eq!(b.state["review"]["entries"][0]["note"], "updated");
+    let reviewed = b.state["review"]["revision"].clone();
+    a.call("removeTodo", json!({"key":first})).unwrap();
+    a.call("savePreferences", json!({})).unwrap();
+    assert!(
+        b.call("freezeReview", json!({"revision":reviewed}))
+            .is_err()
+    );
+    assert!(b.state["review"].is_null());
+    assert_eq!(b.state["todos"]["selected"], 0);
+    assert_eq!(b.state["todos"]["items"][0]["note"], "unselected");
+    assert_eq!(a.state["chat"]["draft"], "private");
+}
+
+#[test]
+fn handwritten_orders_and_selected_modules_follow_locations_but_approvals_stay_frozen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    // A step and a module share the same code without sharing an identity.
+    doc["modules"] = json!([{"id":"api","name":"service","code":["src/a.py:a"]}]);
+    fs::write(&map, doc.to_string()).unwrap();
+    let mut h = Host::start(&root);
+    h.call("openProject", json!({"map":map})).unwrap();
+    let original = h.state["project"]["revision"].clone();
+    let key = h.state["chat"]["projectKey"].clone();
+    h.call(
+        "addBaskets",
+        json!({"items":[
+            {"ids":["A1","A2","api"],"note":"keep both","action":"optimize"},
+            {"ids":["A1"],"note":"also A1"},
+            {"ids":["A1"],"difference":{"id":"A1"},"approval":"event"},
+            {"ids":["api"],"note":"only the API"}
+        ],"projectKey":key,"revision":original}),
+    )
+    .unwrap();
+    h.call("chatContext", json!({"addStep":"api"})).unwrap();
+    h.call("savePreferences", json!({})).unwrap();
+    let first = h.state["todos"]["items"][0].clone();
+    assert!(first["noteKey"].is_string());
+    assert_ne!(first["noteKey"], h.state["todos"]["items"][1]["noteKey"]);
+    assert!(h.state["todos"]["items"][2]["noteKey"].is_null());
+    doc["stages"][0]["nodes"][0]["id"] = json!("A2");
+    doc["stages"][0]["nodes"][1]["id"] = json!("A1");
+    doc["modules"][0]["id"] = json!("http");
+    publish_edit(&map, doc.to_string());
+    for _ in 0..2 {
+        h.call("openProject", json!({"map":map})).unwrap();
+        let rows = &h.state["todos"]["items"];
+        assert_eq!(rows[0]["step"], "A2");
+        assert_eq!(rows[0]["targets"], json!(["A2", "A1", "http"]));
+        assert_eq!(rows[0]["basket"]["ids"], rows[0]["targets"]);
+        assert_eq!(rows[0]["note"], "keep both");
+        assert_eq!(rows[1]["step"], "A2");
+        assert!(rows[1]["targetProblem"].is_null());
+        assert_eq!(rows[2]["targets"], json!(["A1"]));
+        assert_eq!(rows[3]["targets"], json!(["http"]));
+        assert_eq!(rows[3]["title"], "service");
+        assert_eq!(h.state["chat"]["steps"], json!(["http"]));
+    }
+    for (project_key, revision) in [
+        (key, original),
+        (json!("elsewhere"), h.state["project"]["revision"].clone()),
+    ] {
+        let late = json!({
+            "projectKey": project_key, "revision": revision,
+            "items": [{"ids":["A1"],"note":"late"}]
+        });
+        assert!(h.call("addBaskets", late).is_err());
+    }
+    assert_eq!(h.state["todos"]["items"].as_array().unwrap().len(), 4);
+    let updated = h.state["todos"]["items"][0].clone();
+    assert_ne!(first["key"], updated["key"]);
+    assert_eq!(first["noteKey"], updated["noteKey"]);
+    for key in [&first["key"], &first["noteKey"]] {
+        assert!(h.call("removeTodo", json!({"key":key})).is_err());
+    }
+    h.call(
+        "editTodo",
+        json!({"key":first["noteKey"],"note":"typed during reload"}),
+    )
+    .unwrap();
+    assert_eq!(h.state["todos"]["items"][0]["note"], "typed during reload");
+    assert_eq!(h.state["todos"]["items"][1]["note"], "also A1");
+    h.call("removeTodo", json!({"key":updated["key"]})).unwrap();
+    assert!(
+        h.call("editTodo", json!({"key":first["noteKey"],"note":"late"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn unresolved_order_locations_cannot_silently_use_a_recycled_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut h = Host::start(&root);
+    h.call("openProject", json!({"map":map})).unwrap();
+    h.call(
+        "addBaskets",
+        json!({"items":[{"ids":["A1"],"note":"for the original function"}]}),
+    )
+    .unwrap();
+    h.call("chatContext", json!({"addStep":"A1"})).unwrap();
+    h.call("savePreferences", json!({})).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    doc["stages"][0]["nodes"][0]["code"] = json!(["other.py:unrelated"]);
+    publish_edit(&map, doc.to_string());
+    h.call("openProject", json!({"map":map})).unwrap();
+    let item = h.state["todos"]["items"][0].clone();
+    assert!(item["targetProblem"].as_str().unwrap().contains("A1"));
+    assert_eq!(item["note"], "for the original function");
+    assert_eq!(item["targetProblem"], h.state["chat"]["context"]["problem"]);
+    assert!(h.call("copyTodos", json!({})).is_err());
+    h.call("chatDraft", json!({"text":"check old step","flush":true}))
+        .unwrap();
+    doc["stages"][0]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"A3","title":"back","what":"same code","code":["src/a.py:a"]}));
+    publish_edit(&map, doc.to_string());
+    h.call("openProject", json!({"map":map})).unwrap();
+    assert!(h.state["todos"]["items"][0]["targetProblem"].is_null());
+    assert_eq!(h.state["todos"]["items"][0]["targets"], json!(["A3"]));
+    assert_eq!(h.state["chat"]["steps"], json!(["A3"]));
+    assert_eq!(h.state["chat"]["draft"], "check old step");
+    assert!(h.state["chat"]["context"]["problem"].is_null());
+    h.call("copyTodos", json!({})).unwrap();
+}
+
+#[test]
+fn preparing_a_question_is_atomic_and_never_sends_or_replaces_a_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut a = Host::start(&root);
+    a.call("openProject", json!({"map":map})).unwrap();
+    let key = a.state["chat"]["projectKey"].clone();
+    let revision = a.state["project"]["revision"].clone();
+    a.call("setChat", json!({"mode":"Plan"})).unwrap();
+    a.call("chatContext", json!({"addStep":"A1"})).unwrap();
+    a.call("savePreferences", json!({})).unwrap();
+    let request = json!({"projectKey":key,"revision":revision,"mode":"Ask",
+        "steps":["A2","A2"],"file":"src/b.py","text":"Explain this function"});
+    let before = a.state["chat"].clone();
+    for (field, bad) in [
+        ("file", json!("gone.py")),
+        ("steps", json!(["A2", "X"])),
+        ("revision", json!("stale")),
+        ("projectKey", json!("elsewhere")),
+    ] {
+        let mut wrong = request.clone();
+        wrong[field] = bad;
+        assert!(a.call("askAbout", wrong).is_err(), "{field}");
+        assert_eq!(a.state["chat"], before);
+    }
+    let mut b = Host::start(&root);
+    b.call("openProject", json!({"map":map})).unwrap();
+    a.call("askAbout", request.clone()).unwrap();
+    let prepared = a.state["chat"].clone();
+    assert_eq!(prepared["mode"], "Ask");
+    assert_eq!(prepared["steps"], json!(["A2"]));
+    assert_eq!(prepared["files"], json!(["src/b.py"]));
+    assert_eq!(prepared["draft"], "Explain this function");
+    assert!(prepared["live"].is_null());
+    assert_eq!(prepared["turns"], json!([]));
+    let mut replacement = request;
+    replacement["text"] = json!("Do not replace");
+    assert!(a.call("askAbout", replacement.clone()).is_err());
+    assert_eq!(a.state["chat"], prepared);
+    // B's on-screen draft is empty, but another window already saved a
+    // different question. Roll back B's selection, text, page and mode too.
+    let previous = b.state["chat"].clone();
+    assert!(b.call("askAbout", replacement).is_err());
+    assert_eq!(b.state["chat"], previous);
+    b.call("openProject", json!({"map":map})).unwrap();
+    assert_eq!(b.state["chat"]["draft"], prepared["draft"]);
+    assert_eq!(b.state["chat"]["files"], prepared["files"]);
+}
+
+#[test]
+fn orders_on_one_step_keep_their_keys_through_moves_removals_and_reopening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut h = Host::start(&root);
+    h.call("openProject", json!({"map":map})).unwrap();
+    h.call(
+        "addBaskets",
+        json!({"items":[
+            {"ids":["A1"],"note":"first"},{"ids":["A1"],"note":"second"}
+        ]}),
+    )
+    .unwrap();
+    let first = h.state["todos"]["items"][0]["key"].clone();
+    let second = h.state["todos"]["items"][1]["key"].clone();
+    h.call("moveTodo", json!({"key":first,"up":false})).unwrap();
+    h.call("editTodo", json!({"key":first,"note":"after move"}))
+        .unwrap();
+    let items = &h.state["todos"]["items"];
+    assert_eq!(items[0]["key"], second);
+    assert_eq!(items[0]["note"], "second");
+    assert_eq!(items[1]["key"], first);
+    assert_eq!(items[1]["basket"]["note"], "after move");
+    h.call("removeTodo", json!({"key":second})).unwrap();
+    h.call("savePreferences", json!({})).unwrap();
+    h.call("openProject", json!({"map":map})).unwrap();
+    assert!(
+        h.call("editTodo", json!({"key":second,"note":"wrong"}))
+            .is_err()
+    );
+    assert_eq!(h.state["todos"]["items"][0]["key"], first);
+    assert_eq!(h.state["todos"]["items"][0]["note"], "after move");
+}
+
+#[test]
+fn late_chat_writes_cannot_cross_bindings_and_flush_acknowledges_the_actual_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let other = root.join("second");
+    fs::create_dir_all(&other).unwrap();
+    let mut h = Host::start(&root);
+    h.call("openProject", json!({"map":map})).unwrap();
+    let original = h.state["chat"]["projectKey"].clone();
+    assert!(original.is_string());
+    h.call("openProject", json!({"map":map,"repo":other}))
+        .unwrap();
+    let key = h.state["chat"]["projectKey"].clone();
+    assert_ne!(key, original);
+    let mut mismatch = None;
+    for method in ["chatDraft", "sendChat"] {
+        // Empty text is also rejected by the sender; compare with the stale
+        // draft error without ever invoking a model.
+        let text = if method == "sendChat" {
+            ""
+        } else {
+            "stale text"
+        };
+        let error = h
+            .call(
+                method,
+                json!({"projectKey":original,"mode":"Ask","text":text}),
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.get_or_insert_with(|| error.clone()), &error);
+        assert_eq!(h.state["chat"]["draft"], "");
+    }
+    h.call(
+        "chatDraft",
+        json!({"text":"bound","projectKey":key,"flush":true}),
+    )
+    .unwrap();
+    let file = root.join("state/workspace.json");
+    let on_disk: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(on_disk[key.as_str().unwrap()]["chat"]["draft"], "bound");
+    h.call("openProject", json!({"map":map})).unwrap();
+    assert_eq!(h.state["chat"]["projectKey"], original);
+    assert_eq!(h.state["chat"]["draft"], "");
+}
+
+#[test]
+fn an_explicit_save_confirms_durability_and_keeps_conflicting_edits_in_the_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let path = root.join("state/workspace.json");
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    for h in [&mut first, &mut second] {
+        h.call("openProject", json!({"map":map})).unwrap();
+    }
+    first.call("chatDraft", json!({"text":"saved"})).unwrap();
+    first.call("savePreferences", json!({})).unwrap();
+    let before = fs::read(&path).unwrap();
+    let data: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(
+        data.as_object().unwrap().values().next().unwrap()["chat"]["draft"],
+        "saved"
+    );
+    second.call("chatDraft", json!({"text":"pending"})).unwrap();
+    for _ in 0..2 {
+        assert!(second.call("savePreferences", json!({})).is_err());
+        assert_eq!(second.state["chat"]["draft"], "pending");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    // Saving before close is not permission to reload and forget this draft.
+    assert!(second.call("openProject", json!({"map":map})).is_err());
+    assert_eq!(second.state["chat"]["draft"], "pending");
+    second.call("chatDraft", json!({"text":"saved"})).unwrap();
+    second.call("addTodos", json!({"steps":["A1"]})).unwrap();
+    second.call("savePreferences", json!({})).unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        after.as_object().unwrap().values().next().unwrap()["todos"][0]["step"],
+        "A1"
+    );
+}
+
+#[test]
+fn a_draft_conflict_cannot_silently_replace_the_open_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    let open = |host: &mut Host| host.call("openProject", json!({"map":map}));
+    open(&mut first).unwrap();
+    open(&mut second).unwrap();
+    first
+        .call("chatDraft", json!({"text":"first window"}))
+        .unwrap();
+    open(&mut first).unwrap();
+    second
+        .call("chatDraft", json!({"text":"second window"}))
+        .unwrap();
+    assert!(open(&mut second).is_err());
+    assert_eq!(second.state["chat"]["draft"], "second window");
+    let other = map.with_file_name("other.json");
+    fs::copy(&map, &other).unwrap();
+    // Another switch is not an explicit reload of the conflicting map.
+    assert!(second.call("openProject", json!({"map":other})).is_err());
+    assert_eq!(second.state["chat"]["draft"], "second window");
+    second
+        .call("chatDraft", json!({"text":"revised draft"}))
+        .unwrap();
+    assert!(open(&mut second).is_err());
+    assert_eq!(second.state["chat"]["draft"], "revised draft");
+    open(&mut first).unwrap();
+    assert_eq!(first.state["chat"]["draft"], "first window");
+}
+
+#[test]
+fn a_late_todo_edit_cannot_land_on_the_same_id_in_another_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let other = map.with_file_name("other.json");
+    fs::copy(&map, &other).unwrap();
+    let mut h = Host::start(&root);
+    let setup = |host: &mut Host, map: &std::path::Path| {
+        host.call("openProject", json!({"map":map})).unwrap();
+        host.call("addTodos", json!({"steps":["A1"]})).unwrap();
+        host.state["todos"]["items"][0]["key"].clone()
+    };
+    let old = setup(&mut h, &map);
+    let new = setup(&mut h, &other);
+    assert!(
+        h.call("editTodo", json!({"key":old,"note":"wrong map"}))
+            .is_err()
+    );
+    assert_eq!(h.state["todos"]["items"][0]["note"], "");
+    h.call("editTodo", json!({"key":new,"note":"this map"}))
+        .unwrap();
+}
+
+#[test]
+fn losing_a_primary_location_while_moving_does_not_retarget_the_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    let mut body: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    body["stages"][0]["nodes"][0]["code"] = json!(["src/a.py", "src/a.py:a"]);
+    fs::write(&map, body.to_string()).unwrap();
+    let mut h = Host::start(&root);
+    open(&mut h);
+    h.call("chatContext", json!({"addStep":"A1"})).unwrap();
+    h.call("addTodos", json!({"steps":["A1"]})).unwrap();
+    open(&mut h);
+    let rows = &mut body["stages"][0]["nodes"];
+    rows[0]["code"] = json!(["src/a.py:a"]);
+    rows[0]["id"] = json!("A2");
+    rows[1]["id"] = json!("A1");
+    publish_edit(&map, body.to_string());
+    open(&mut h);
+    assert_eq!(h.state["chat"]["steps"], json!(["A2"]));
+    assert_eq!(h.state["todos"]["items"][0]["step"], "A2");
+}
+
+#[test]
+fn pending_targets_follow_the_step_when_its_id_is_reused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut host = Host::start(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    open(&mut host);
+    host.call("addTodos", json!({"steps":["A1","A2"]})).unwrap();
+    host.call("chatContext", json!({"addStep":"A1"})).unwrap();
+    host.call("chatDraft", json!({"text":"creation"})).unwrap();
+    open(&mut host);
+    let old_key = host.state["todos"]["items"][0]["key"].clone();
+    let mut next: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    let nodes = next["stages"][0]["nodes"].as_array_mut().unwrap();
+    nodes.swap(0, 1);
+    nodes[0]["id"] = json!("A1");
+    nodes[1]["id"] = json!("A2");
+    fs::write(map.with_file_name("arch-map.update.json"), next.to_string()).unwrap();
+    host.until("renumbering", |h| {
+        h.state
+            .get("mapUpdate")
+            .is_some_and(|v| v["items"].is_array())
+    });
+    let revision = host.state["mapUpdate"]["revision"].clone();
+    host.call(
+        "takeUpdate",
+        json!({"keys":["arrangement"],"revision":revision}),
+    )
+    .unwrap();
+    assert!(
+        host.call("editTodo", json!({"key":old_key,"note":"obsolete"}))
+            .is_err()
+    );
+    for _ in 0..2 {
+        assert_eq!(host.state["todos"]["items"][0]["step"], "A2");
+        assert_eq!(host.state["todos"]["items"][0]["title"], "创建");
+        assert_eq!(host.state["todos"]["items"][1]["step"], "A1");
+        assert_eq!(host.state["chat"]["steps"], json!(["A2"]));
+        assert_eq!(host.state["chat"]["draft"], "creation");
+        open(&mut host);
+    }
+    let current_key = host.state["todos"]["items"][0]["key"].clone();
+    host.call(
+        "editTodo",
+        json!({"key":current_key,"note":"keep on creation"}),
+    )
+    .unwrap();
+    open(&mut host);
+    assert_eq!(host.state["todos"]["items"][0]["note"], "keep on creation");
+    assert_eq!(host.state["todos"]["items"][0]["title"], "创建");
+}
+
+#[test]
+fn pending_targets_survive_offline_renumbering_and_an_unrelated_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    {
+        let mut h = Host::start(&root);
+        open(&mut h);
+        h.call("addTodos", json!({"steps":["A2"]})).unwrap();
+        h.call("chatContext", json!({"addStep":"A2"})).unwrap();
+        open(&mut h);
+    }
+    let mut next: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    let nodes = next["stages"][0]["nodes"].as_array_mut().unwrap();
+    nodes[0]["id"] = json!("A2");
+    nodes[1]["id"] = json!("A1");
+    fs::write(&map, next.to_string()).unwrap();
+    let mut h = Host::start(&root);
+    open(&mut h);
+    assert_eq!(h.state["chat"]["steps"], json!(["A1"]));
+    assert_eq!(h.state["todos"]["items"][0]["title"], "核对");
+    h.call("chatDraft", json!({"text":"must stay on check"}))
+        .unwrap();
+    open(&mut h);
+    assert_eq!(h.state["chat"]["steps"], json!(["A1"]));
+    assert_eq!(h.state["todos"]["items"][0]["step"], "A1");
+}
+
+#[test]
+fn a_todo_merged_from_disk_keeps_its_location_on_the_next_live_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    let settings = root.join("state/workspace.json");
+    let other_window = {
+        let mut first = Host::start(&root);
+        open(&mut first);
+        first.call("addTodos", json!({"steps":["A1"]})).unwrap();
+        open(&mut first);
+        fs::read(&settings).unwrap()
+    };
+    // Replay a saved edit from another window after opening the interim map.
+    fs::write(&settings, "{}").unwrap();
+    let mut next: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    next["stages"][0]["nodes"][0]["code"] = json!(["src/a.py"]);
+    publish_edit(&map, next.to_string());
+    let mut h = Host::start(&root);
+    open(&mut h);
+    fs::write(&settings, other_window).unwrap();
+    h.call("addTodos", json!({"steps":["A2"]})).unwrap();
+    h.until("both todos after save", |h| {
+        h.state["todos"]["items"].as_array().unwrap().len() == 2
+    });
+    let revision = h.state["project"]["revision"].clone();
+    next["stages"][0]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"A3","title":"restored","what":"original action","code":["src/a.py:a"]}));
+    publish_edit(&map, next.to_string());
+    h.until("renumbered map", |h| {
+        h.state["project"]["revision"] != revision
+    });
+    h.call("recent", json!({})).unwrap();
+    let ids = |h: &Host| {
+        h.state["todos"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["step"].clone())
+            .collect::<Vec<_>>()
+    };
+    let live = ids(&h);
+    open(&mut h);
+    assert_eq!(ids(&h), [json!("A3"), json!("A2")]);
+    assert_eq!(live, ids(&h));
+}
+
+fn reselect_reused_id(todo: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    let select = |h: &mut Host| {
+        if todo {
+            h.call("addTodos", json!({"steps":["A1"]})).unwrap();
+        } else {
+            h.call("chatContext", json!({"addStep":"A1"})).unwrap();
+        }
+    };
+    let mut h = Host::start(&root);
+    open(&mut h);
+    select(&mut h);
+    open(&mut h);
+    let mut next: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    next["stages"][0]["nodes"][0]["code"] = json!(["src/a.py"]);
+    publish_edit(&map, next.to_string());
+    open(&mut h);
+    if todo {
+        let key = h.state["todos"]["items"][0]["key"].clone();
+        h.call("removeTodo", json!({"key":key})).unwrap();
+    } else {
+        h.call("chatContext", json!({"removeStep":"A1"})).unwrap();
+    }
+    // Cancel and reselect before the deferred preferences write.
+    select(&mut h);
+    open(&mut h);
+    drop(h);
+    next["stages"][0]["nodes"][1]["code"] = json!(["src/a.py:a"]);
+    publish_edit(&map, next.to_string());
+    let mut h = Host::start(&root);
+    open(&mut h);
+    if todo {
+        assert_eq!(h.state["todos"]["items"][0]["step"], "A1");
+    } else {
+        assert_eq!(h.state["chat"]["steps"], json!(["A1"]));
+    }
+}
+
+#[test]
+fn reselecting_a_reused_id_in_chat_replaces_the_old_target() {
+    reselect_reused_id(false);
+}
+
+#[test]
+fn reselecting_a_reused_id_in_todos_replaces_the_old_target() {
+    reselect_reused_id(true);
+}
+
+#[test]
+fn an_intermediate_map_retains_the_next_location_even_without_a_manual_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    {
+        let mut h = Host::start(&root);
+        open(&mut h);
+        h.call("addTodos", json!({"steps":["A1"]})).unwrap();
+        h.call("chatContext", json!({"addStep":"A1"})).unwrap();
+        open(&mut h);
+    }
+    let mut next: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+    next["stages"][0]["nodes"][0]["code"] = json!(["src/a.py:a", "src/a.py"]);
+    publish_edit(&map, next.to_string());
+    {
+        let mut h = Host::start(&root);
+        open(&mut h);
+        open(&mut h);
+    }
+    let nodes = &mut next["stages"][0]["nodes"];
+    nodes[0]["code"] = json!(["src/a.py"]);
+    nodes[0]["id"] = json!("A2");
+    nodes[1]["id"] = json!("A1");
+    publish_edit(&map, next.to_string());
+    let mut h = Host::start(&root);
+    open(&mut h);
+    assert_eq!(h.state["chat"]["steps"], json!(["A2"]));
+    assert_eq!(h.state["todos"]["items"][0]["title"], "创建");
+}
+
+#[test]
+fn a_rejected_send_does_not_switch_the_open_conversation_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut h = Host::start(&root);
+    h.call("openProject", json!({"map": map})).unwrap();
+    h.call("setChat", json!({"mode":"Plan"})).unwrap();
+    h.call("chatDraft", json!({"text":"keep"})).unwrap();
+    assert!(
+        h.call("sendChat", json!({"mode":"Ask","text":"  "}))
+            .is_err()
+    );
+    h.call("recent", json!({})).unwrap();
+    assert_eq!(h.state["chat"]["mode"], "Plan");
+    assert_eq!(h.state["chat"]["draft"], "keep");
+}
+
+#[test]
+fn a_draft_and_its_context_cannot_be_spliced_across_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map}));
+    open(&mut first).unwrap();
+    open(&mut second).unwrap();
+    first.call("chatContext", json!({"addStep":"A1"})).unwrap();
+    open(&mut first).unwrap();
+    let settings = root.join("state/workspace.json");
+    let saved = fs::read(&settings).unwrap();
+    second
+        .call("chatDraft", json!({"text":"unrelated question"}))
+        .unwrap();
+    assert!(open(&mut second).is_err());
+    assert_eq!(second.state["chat"]["draft"], "unrelated question");
+    assert_eq!(second.state["chat"]["steps"], json!([]));
+    assert_eq!(fs::read(&settings).unwrap(), saved);
+    open(&mut second).unwrap();
+    assert_eq!(second.state["chat"]["steps"], json!(["A1"]));
+    assert_eq!(second.state["chat"]["draft"], "");
+}
+
+#[test]
+fn a_new_chat_does_not_inherit_another_windows_pending_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut a = Host::start(&root);
+    let mut b = Host::start(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map}));
+    open(&mut a).unwrap();
+    open(&mut b).unwrap();
+    a.call("chatDraft", json!({"text":"old thread"})).unwrap();
+    open(&mut a).unwrap();
+    b.call("newChat", json!({})).unwrap();
+    assert!(open(&mut b).is_err());
+    assert_eq!(b.state["chat"]["draft"], "");
+    open(&mut a).unwrap();
+    assert_eq!(a.state["chat"]["draft"], "old thread");
+}
+
+#[test]
+fn a_rejected_chat_request_has_no_partial_effects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut host = Host::start(&root);
+    let open = |h: &mut Host| h.call("openProject", json!({"map":map})).unwrap();
+    open(&mut host);
+    host.call("chatContext", json!({"addStep":"A2"})).unwrap();
+    let before = host.state["chat"].clone();
+    assert!(
+        host.call(
+            "chatContext",
+            json!({"removeStep":"A2","addStep":"A1","addFile":"absent.file"})
+        )
+        .is_err()
+    );
+    assert_eq!(host.state["chat"]["steps"], before["steps"]);
+    assert!(
+        host.call(
+            "setChat",
+            json!({"mode":"Business","provider":"unavailable"})
+        )
+        .is_err()
+    );
+    assert_eq!(host.state["chat"]["mode"], before["mode"]);
+    host.call("chatDraft", json!({"text":"still here"}))
+        .unwrap();
+    open(&mut host);
+    assert_eq!(host.state["chat"]["steps"], json!(["A2"]));
+}
+
+#[test]
+fn a_temporarily_unreadable_settings_file_retries_the_pending_save_before_switching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut host = Host::start(&root);
+    let open = |host: &mut Host| host.call("openProject", json!({"map":map}));
+    open(&mut host).unwrap();
+    let settings = root.join("state/workspace.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, b"temporarily invalid").unwrap();
+    host.call("chatDraft", json!({"text":"keep after repair"}))
+        .unwrap();
+    assert!(open(&mut host).is_err());
+    assert_eq!(fs::read(&settings).unwrap(), b"temporarily invalid");
+    fs::write(&settings, b"{}").unwrap();
+    open(&mut host).unwrap();
+    assert_eq!(host.state["chat"]["draft"], "keep after repair");
+    assert!(
+        fs::read_to_string(settings)
+            .unwrap()
+            .contains("keep after repair")
+    );
+}
+
+#[test]
+fn a_failed_map_todo_cannot_authorize_discarding_an_unrelated_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    let open = |host: &mut Host| host.call("openProject", json!({"map":map}));
+    open(&mut first).unwrap();
+    open(&mut second).unwrap();
+    first
+        .call("chatDraft", json!({"text":"other edit"}))
+        .unwrap();
+    open(&mut first).unwrap();
+    second.call("chatDraft", json!({"text":"my edit"})).unwrap();
+    assert!(second.call("draftMap", json!({})).is_err());
+    assert!(second.call("draftMap", json!({})).is_err());
+    assert!(open(&mut second).is_err());
+    assert_eq!(second.state["chat"]["draft"], "my edit");
+    open(&mut second).unwrap();
+    assert_eq!(second.state["chat"]["draft"], "other edit");
+    assert!(
+        second.state["todos"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn adding_the_same_step_in_two_windows_cannot_duplicate_the_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    let open = |host: &mut Host| {
+        host.call("openProject", json!({"map":map})).unwrap();
+    };
+    open(&mut first);
+    open(&mut second);
+    first.call("addTodos", json!({"steps":["A1"]})).unwrap();
+    let key = first.state["todos"]["items"][0]["key"].clone();
+    first
+        .call("editTodo", json!({"key":key,"note":"verify order"}))
+        .unwrap();
+    open(&mut first);
+    second.call("addTodos", json!({"steps":["A1"]})).unwrap();
+    open(&mut second);
+    let items = second.state["todos"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["note"], "verify order");
+}
+
+#[test]
+fn simultaneous_todo_additions_are_both_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let mut first = Host::start(&root);
+    let mut second = Host::start(&root);
+    let open = |host: &mut Host| {
+        host.call("openProject", json!({"map":map})).unwrap();
+    };
+    open(&mut first);
+    open(&mut second);
+    first.call("addTodos", json!({"steps":["A1"]})).unwrap();
+    open(&mut first);
+    second.call("addTodos", json!({"steps":["A2"]})).unwrap();
+    open(&mut second);
+    let items = second.state["todos"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0]["key"], items[1]["key"]);
 }
 
 #[test]
@@ -423,7 +1295,7 @@ fn beginner_guide_trial_is_opt_in_and_reset_by_a_watched_map_change() {
     // A watched edit resets the beginner preview even with the same repository and map path.
     body["project"] = json!("Updated shop");
     let updated = serde_json::to_vec(&body).unwrap();
-    fs::write(&map, &updated).unwrap();
+    publish_edit(&map, &updated);
     host.until("map watcher observed the new revision", |h| {
         h.state["project"]["revision"] != guide["revision"]
     });
@@ -671,7 +1543,7 @@ fn window_protocol_keeps_every_decision_bound_to_what_the_user_saw() {
     // An outside edit reloads the map and tells the window.
     let revision = host.state["project"]["revision"].clone();
     let edited = fs::read_to_string(&map).unwrap().replace("创建", "新建");
-    fs::write(&map, edited).unwrap();
+    publish_edit(&map, edited);
     host.until("map reload", |h| h.state["project"]["revision"] != revision);
 
     // Repeated chat-only requests must still let the preference-save deadline fire.
@@ -1014,6 +1886,10 @@ fn a_first_map_is_kept_in_the_platform_folder_when_no_settings_file_is_named() {
         &root,
         &[
             ("ARCHMAP_DESKTOP_STATE", Path::new("")),
+            // Exercise platform defaults even when the developer normally
+            // keeps Coevon's files under an explicit location.
+            ("COEVON_HOME", Path::new("")),
+            ("COEVON_MAPS", Path::new("")),
             ("HOME", &home),
             ("XDG_STATE_HOME", &home.join("state")),
             ("XDG_DATA_HOME", &home.join("share")),
@@ -2724,6 +3600,34 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
 }
 
 #[test]
+fn an_edit_to_an_empty_map_while_drawing_keeps_its_bytes_and_todo() {
+    let Some(engine) = engine() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let repo = root.join("board");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("app.py"), "def main():\n    return 1\n").unwrap();
+    let mut host = Host::start_with(&root, &[("COEVON_CBM", &engine)]);
+    let target = root.join("state/empty.json");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let original = r#"{"schema":2,"project":"board","summary":"first","root":".","stages":[]}"#;
+    fs::write(&target, original).unwrap();
+    host.call("openProject", json!({"map":target,"repo":repo}))
+        .unwrap();
+    host.call("draftMap", json!({})).unwrap();
+    let request = host.call("draftFromCode", json!({})).unwrap();
+    let edited = original.replace("first", "later");
+    fs::write(&target, &edited).unwrap();
+    host.until("redraw checked against the open map", |h| {
+        h.state["creating"]["asked"] == request["asked"]
+            && h.state["creating"]["state"] != "reading"
+    });
+    assert_eq!(fs::read_to_string(&target).unwrap(), edited);
+    assert_eq!(host.state["creating"]["state"], "failed");
+    assert_eq!(host.state["todos"]["items"][0]["map"]["kind"], "draft");
+}
+
+#[test]
 fn background_redraw_clears_only_its_own_todo_and_preserves_draft_bytes() {
     let Some(engine) = engine() else { return };
     let tmp = tempfile::tempdir().unwrap();
@@ -2850,7 +3754,7 @@ fn an_agents_map_update_is_taken_item_by_item_and_a_bad_one_is_refused_whole() {
             {"id": "A2", "title": "核对", "what": "核对订单", "code": ["src/b.py:nope"]},
         ]},
     ]});
-    fs::write(&update_file, bad.to_string()).unwrap();
+    publish_edit(&update_file, bad.to_string());
     host.until("the refusal", |h| {
         h.state.get("mapUpdate").is_some_and(|u| {
             u["problem"]
@@ -2869,7 +3773,7 @@ fn an_agents_map_update_is_taken_item_by_item_and_a_bad_one_is_refused_whole() {
         ]},
     ]});
     // A different length, so the change is seen even within the same second.
-    fs::write(&update_file, format!("{good}\n\n")).unwrap();
+    publish_edit(&update_file, format!("{good}\n\n"));
     host.until("the items", |h| {
         h.state["mapUpdate"]["items"]
             .as_array()
@@ -2882,14 +3786,35 @@ fn an_agents_map_update_is_taken_item_by_item_and_a_bad_one_is_refused_whole() {
         .map(|i| i["key"].as_str().unwrap())
         .collect();
     assert_eq!(keys, ["arrangement", "stage:A", "step:src/a.py:a"]);
+    let before = fs::read(&map).unwrap();
+    for method in ["takeUpdate", "leaveUpdate"] {
+        assert!(
+            host.call(method, json!({"keys":["stage:A"], "revision":"obsolete"}))
+                .is_err()
+        );
+        assert_eq!(fs::read(&map).unwrap(), before);
+        assert!(update_file.exists());
+    }
     // Take the stage's words, leave the step's, then take what is left.
-    host.call("takeUpdate", json!({"keys": ["stage:A"]}))
-        .unwrap();
+    let revision = host.state["mapUpdate"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.call(
+        "takeUpdate",
+        json!({"keys": ["stage:A"], "revision":revision}),
+    )
+    .unwrap();
     host.until("two items", |h| {
         h.state["mapUpdate"]["items"]
             .as_array()
             .is_some_and(|a| a.len() == 2)
     });
+    assert!(
+        host.call("leaveUpdate", json!({"revision":revision}))
+            .is_err()
+    );
+    assert!(update_file.exists());
     host.call("leaveUpdate", json!({"keys": ["step:src/a.py:a"]}))
         .unwrap();
     host.call("takeUpdate", json!({})).unwrap();
@@ -3429,6 +4354,165 @@ fn the_system_map_joins_the_group_maps_where_their_code_connects() {
 }
 
 #[test]
+fn assembly_history_preserves_external_edits_and_retries_the_same_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let mut host = Host::start(&root);
+    let map = root.join("board.json");
+    let original = br#"{"stages":[{"nodes":[{"id":"A1","from":{"step":"B1"}}]}]}"#;
+    fs::write(&map, original).unwrap();
+    host.call("setPlan", json!({"map":map, "step":"A1","how":"reference"}))
+        .unwrap();
+    let edited = fs::read(&map).unwrap();
+    let external = br#"{"project":"someone else","stages":[]}"#;
+    for (method, expected, restored) in [
+        ("assemblyUndo", edited.as_slice(), original.as_slice()),
+        ("assemblyRedo", original.as_slice(), edited.as_slice()),
+    ] {
+        fs::write(&map, external).unwrap();
+        let result = host.call(method, json!({"map":map}));
+        assert_eq!(fs::read(&map).unwrap(), external, "{result:?}");
+        assert!(result.is_err());
+        fs::write(&map, expected).unwrap();
+        host.call(method, json!({"map":map})).unwrap();
+        assert_eq!(fs::read(&map).unwrap(), restored);
+    }
+}
+
+#[test]
+fn assembly_history_rejects_a_different_target_and_keeps_redo_on_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let mut host = Host::start(&root);
+    let map = root.join("board.json");
+    let other = root.join("other.json");
+    for path in [&map, &other] {
+        fs::write(
+            path,
+            br#"{"stages":[{"nodes":[{"id":"A1","from":{"step":"B1"}}]}]}"#,
+        )
+        .unwrap();
+    }
+    host.call("setPlan", json!({"map":map, "step":"A1","how":"rework"}))
+        .unwrap();
+    let edited = fs::read(&map).unwrap();
+    assert!(host.call("assemblyUndo", json!({"map":other})).is_err());
+    assert_eq!(fs::read(&map).unwrap(), edited);
+    host.call("assemblyUndo", json!({"map":map})).unwrap();
+    assert!(
+        host.call(
+            "setPlan",
+            json!({"map":map, "step":"missing","how":"rework"})
+        )
+        .is_err()
+    );
+    host.call("assemblyRedo", json!({"map":map})).unwrap();
+    assert_eq!(fs::read(&map).unwrap(), edited);
+}
+
+#[test]
+fn repeating_an_assembly_plan_does_not_consume_redo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let mut host = Host::start(&root);
+    let map = root.join("board.json");
+    fs::write(
+        &map,
+        br#"{"stages":[{"nodes":[{"id":"A1","from":{"step":"B1"}}]}]}"#,
+    )
+    .unwrap();
+    let plan = |how| json!({"map":map, "step":"A1","how":how});
+    host.call("setPlan", plan("reference")).unwrap();
+    host.call("setPlan", plan("rework")).unwrap();
+    let expected = fs::read(&map).unwrap();
+    host.call("assemblyUndo", json!({"map":map})).unwrap();
+    host.call("setPlan", plan("reference")).unwrap();
+    host.call("assemblyRedo", json!({"map":map})).unwrap();
+    assert_eq!(fs::read(&map).unwrap(), expected);
+}
+
+#[test]
+fn assembly_progress_respects_the_method_owner_and_map_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let mut host = Host::start(&root);
+    let board = root.join("board");
+    fs::create_dir_all(board.join("docs")).unwrap();
+    fs::write(
+        board.join("own.py"),
+        "class A: pass\nclass B:\n    def pay(self): pass\n",
+    )
+    .unwrap();
+    fs::write(board.join("own.ts"), "class A {} class B { pay() {} }\n").unwrap();
+    fs::write(root.join("unrelated.py"), "def pay(): pass\n").unwrap();
+    for map in [board.join("docs/arch-map.json"), board.join("plan.json")] {
+        for (anchor, expected) in [
+            ("own.py:A.pay", 0),
+            ("own.py:B.pay", 1),
+            ("own.py:pay", 1),
+            ("own.ts:A.pay", 0),
+            ("own.ts:B.pay", 1),
+            ("unrelated.py:pay", 0),
+        ] {
+            let node = json!({"id":"A1","from":{"step":"B1"},"code":[anchor]});
+            fs::write(&map, json!({"stages":[{"nodes":[node]}]}).to_string()).unwrap();
+            let progress = host.call("assemblyProgress", json!({"map":map})).unwrap();
+            assert_eq!(progress["landed"], expected, "{map:?} {anchor} {progress}");
+        }
+    }
+}
+
+#[test]
+fn assembly_scope_rejects_a_late_reply_for_another_map_or_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let mut host = Host::start(&root);
+    let map = project(&root);
+    host.call("openProject", json!({"map": map})).unwrap();
+    let other = root.join("other.json");
+    fs::copy(&map, &other).unwrap();
+    let scope = |path: &Path| {
+        let revision = archmap_infra::map_edit::revision(path, &fs::read(path).unwrap()).unwrap();
+        json!({"files":["src/a.py"], "revision":revision})
+    };
+    assert!(host.call("orderScope", scope(&other)).is_err());
+    let current = scope(&map);
+    host.call("orderScope", current.clone()).unwrap();
+    let mut newer = fs::read(&map).unwrap();
+    newer.push(b'\n');
+    fs::write(&map, newer).unwrap();
+    assert!(host.call("orderScope", current).is_err());
+}
+
+#[test]
+fn assembly_progress_requires_real_anchors_in_the_new_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let mut host = Host::start(&root);
+    let board = root.join("board");
+    let map = board.join("docs/arch-map.json");
+    fs::create_dir_all(map.parent().unwrap()).unwrap();
+    fs::write(root.join("outside.py"), "def pay(): pass\n").unwrap();
+    fs::write(board.join("own.py"), "def repay(): pass\n").unwrap();
+    let nodes: Vec<_> = [
+        json!([]),
+        json!(["../outside.py:pay"]),
+        json!(["own.py:pay"]),
+        json!(["own.py:repay"]),
+        json!(["own.py"]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, code)| json!({"id":format!("A{i}"),"from":{"step":"B1"},"code":code}))
+    .collect();
+    fs::write(&map, json!({"stages":[{"nodes":nodes}]}).to_string()).unwrap();
+    let progress = host.call("assemblyProgress", json!({"map":map})).unwrap();
+    assert_eq!(progress["steps"], 5);
+    assert_eq!(progress["landed"], 2, "{progress}");
+    assert_eq!(progress["next"], "A0");
+}
+
+#[test]
 fn a_new_project_takes_a_module_with_what_it_needs_and_lands_when_its_code_is_in() {
     let Some(engine) = engine() else {
         eprintln!("skipped: no code engine on this machine");
@@ -3498,6 +4582,10 @@ fn a_new_project_takes_a_module_with_what_it_needs_and_lands_when_its_code_is_in
         )
     });
     let order = host.state["assembly"].clone();
+    assert_eq!(
+        order["revision"],
+        archmap_infra::map_edit::revision(Path::new(&map), &fs::read(&map).unwrap()).unwrap()
+    );
     let text = order["text"].as_str().unwrap_or_default();
     assert!(text.contains("src/pid.py  pid_update、clamp"), "{order}");
     assert!(text.contains("【依赖】它调用来源里 A2 的函数"), "{text}");

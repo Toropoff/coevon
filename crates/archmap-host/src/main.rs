@@ -68,7 +68,7 @@ fn reply(session: &mut Session, line: &str) -> (Value, ChangedScopes) {
         }
     };
     let scopes = match &request.call {
-        calls::Call::ChatDraft { .. }
+        calls::Call::ChatDraft { flush: false, .. }
         | calls::Call::ChatPage { .. }
         | calls::Call::ChatContext { .. } => ChangedScopes::Chat,
         _ => ChangedScopes::All,

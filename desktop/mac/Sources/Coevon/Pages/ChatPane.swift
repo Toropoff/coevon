@@ -36,7 +36,7 @@ import CoevonCore
     private var live: ChatTurnView.Live?
     /// How the tasks of each plan stood when they were last drawn.
     private var stood: [Int: String] = [:]
-    private var saved = ""
+    private(set) var pendingDraft = false
     private var project: String?
     private var shown: Shown?
     private var wasLive = false
@@ -86,7 +86,10 @@ import CoevonCore
         turns.root.onSize { [weak self] _ in later { self?.settle() } }
         input.onChange { [weak self] in
             guard let self else { return }
-            if !isFilling { draftSoon.restart() }
+            if !isFilling {
+                pendingDraft = true
+                draftSoon.restart()
+            }
             showSend()
         }
         input.view.onLeave { [weak self] in self?.saveDraft() }
@@ -126,12 +129,12 @@ import CoevonCore
         modes[2].isVisible = app.isStrict
         for (b, m) in zip(modes, Self.modes) { b.isOn = m.0 == c.mode }
         history.isOn = c.history
-        let opened = app.project?.map
+        let opened = c.projectKey ?? app.project?.identity
         let isOther = project != opened
         project = opened
-        // What is being typed wins over an older draft that comes back.
-        if isOther || c.draft != saved && input.text == saved { input.text = c.draft }
-        if isOther || input.text == c.draft { saved = c.draft }
+        // An echo from the host does not confirm a successful write to disk.
+        if isOther { pendingDraft = false }
+        if !pendingDraft && input.text != c.draft { input.text = c.draft }
         let words = ["Ask": "chat-ask-about-project-answers", "Plan": "chat-say-how-you-d"][c.mode] ?? "chat-in-your-own-words"
         input.view.placeholder = tr(c.feedbackTo == nil ? words : "chat-say-how-plan-should")
     }
@@ -174,10 +177,21 @@ import CoevonCore
     var hasDraft: Bool { isSending || !input.text.isEmpty }
     func saveDraft() {
         draftSoon.stop()
-        let text = input.text
-        if state == nil || text == saved || !app.host.isConnected || isSending { return }
-        saved = text
-        app.send("chatDraft", ["text": .string(text)])
+        go { [weak self] in _ = await self?.saveNow() }
+    }
+    func acceptProject() {
+        pendingDraft = false
+        refresh()
+    }
+    func saveNow(flush: Bool = true) async -> Bool {
+        draftSoon.stop()
+        guard pendingDraft else { return true }
+        guard let c = state, app.host.isConnected, !isSending else { return false }
+        let text = input.text, origin = project
+        guard await app.ask("chatDraft", ["text": .string(text), "projectKey": JSON(c.projectKey), "flush": .bool(flush)]),
+              project == origin, input.text == text else { return false }
+        if flush { pendingDraft = false }
+        return true
     }
     private func showSend() {
         let live = state?.live
@@ -193,30 +207,34 @@ import CoevonCore
     private func submit() {
         let text = input.text
         guard let c = state, c.live == nil, !isSending, !text.isBlank else { return }
+        let origin = project
         isSending = true
         follows = true
         draftSoon.stop()
         showSend()
         go { [self] in
-            if await deliver(c.mode, text), input.text == text {
-                saved = ""
+            if project == origin, await deliver(c, text), input.text == text, project == origin {
+                pendingDraft = false
                 isFilling = true
                 input.text = ""
                 isFilling = false
             }
             isSending = false
+            if pendingDraft { draftSoon.restart() }
             showSend()
         }
     }
-    private func deliver(_ mode: String, _ text: String) async -> Bool {
-        if saved != text {
-            guard await app.ask("chatDraft", ["text": .string(text)]) else { return false }
-            saved = text
+    private func deliver(_ c: ChatState, _ text: String) async -> Bool {
+        let origin = project
+        if pendingDraft || c.draft != text {
+            guard await app.ask("chatDraft", ["text": .string(text), "projectKey": JSON(c.projectKey), "flush": .bool(true)]),
+                  project == origin, input.text == text else { return false }
+            pendingDraft = false
         }
         let context = state?.context ?? ContextPreview()
         if context.problem?.isEmpty == false { return false }
         let secrets = context.items.filter(\.secret).map(\.label).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-        var request: JSON = ["mode": .string(mode), "text": .string(text)]
+        var request: JSON = ["mode": .string(c.mode), "text": .string(text), "projectKey": JSON(c.projectKey)]
         if !secrets.isEmpty {
             let isSure = await app.confirm(
                 tr("chat-attachment-looks-like-holds"), tr("chat-has-what-looks-like", ["join": joined(secrets)]),
@@ -224,6 +242,7 @@ import CoevonCore
             if !isSure { return false }
             request["allowSecrets"] = true
         }
+        guard project == origin, input.text == text else { return false }
         return await app.ask("sendChat", request)
     }
     private func startNew() {

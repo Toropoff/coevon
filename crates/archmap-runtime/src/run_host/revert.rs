@@ -87,6 +87,7 @@ impl Candidate {
             self.tree.path(),
             &[
                 "diff",
+                "--ignore-submodules=none",
                 "--no-renames",
                 "--name-only",
                 "-z",
@@ -115,17 +116,8 @@ impl Candidate {
             let expected = if ctx.landed.is_some() {
                 &ctx.head
             } else {
-                git::run(
-                    &w.main,
-                    &[
-                        "merge",
-                        "--ff-only",
-                        "--no-autostash",
-                        "--no-overwrite-ignore",
-                        &self.revert,
-                    ],
-                )
-                .map_err(|_| say("revert-target-branch-couldn-t", &[]))?;
+                git::fast_forward(&w.main, &self.revert)
+                    .map_err(|_| say("revert-target-branch-couldn-t", &[]))?;
                 &self.revert
             };
             if target_head(w, &mut BTreeSet::new())? != *expected

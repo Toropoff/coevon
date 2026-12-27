@@ -32,6 +32,8 @@ import CoevonCore
     private var askedForDiff: String?
     var tests = TaskTests.Asked()
     private var seen: [String: String] = [:]
+    private var opening: String?
+    private var selection: UInt = 0
     /// Where it says what to do now, for a task whose card a first hint can point at.
     weak var now: View?
     /// What the agent is doing.
@@ -65,13 +67,35 @@ import CoevonCore
 
     /// Reads the tasks again, and opens the one under way when none is open.
     func opened() {
+        let before = selection
         go { [self] in
-            guard let p = app.project, let d = app.data, samePath(p.map, d.path), samePath(p.repo, d.repo),
-                await app.ask("refreshTasks"), !split.isNarrow, Self.task == nil
+            guard opening == nil, selection == before,
+                let p = app.project, let d = app.data, samePath(p.map, d.path), samePath(p.repo, d.repo),
+                await app.ask("refreshTasks"), app.view == "tasks", app.data?.stateKey == d.stateKey,
+                selection == before, !split.isNarrow, Self.task == nil
             else { return }
             if let c = app.host.tasks?.cards.first(where: { ["running", "waiting"].contains($0.group) }) {
-                await app.ask("openTask", ["id": .string(c.id)])
+                open(c.id)
             }
+        }
+    }
+
+    /// A pending selection hides the previous task's commands. Only the
+    /// latest reply can restore the detail pane, even after a refusal.
+    func open(_ id: String) {
+        split.showsContent = true
+        guard opening != id else { return }
+        selection &+= 1
+        let requested = selection
+        guard opening != nil || Self.task?.id != id else { return }
+        opening = id
+        refresh()
+        go { [self] in
+            guard selection == requested else { return }
+            await app.ask("openTask", ["id": .string(id)])
+            guard selection == requested else { return }
+            opening = nil
+            refresh()
         }
     }
     func toggle(_ n: Int) -> Bool { hasTask && tags.toggle(n) }
@@ -92,7 +116,14 @@ import CoevonCore
 
     func refresh() {
         let (all, task) = (app.host.tasks ?? TasksState(), Self.task)
-        showList(all, open: task?.id)
+        showList(all, open: opening ?? task?.id)
+        if opening != nil {
+            hasTask = false
+            body.show("none")
+            let text = tr("tasks-reading")
+            none.show([Item("opening", version(text)) { Kit.hint(text) }])
+            return
+        }
         hasTask = task != nil
         body.show(hasTask ? "task" : "none")
         if let task { return show(task) }
@@ -178,11 +209,10 @@ import CoevonCore
         b.child = content
         b.set("picked", isOn)
         b.whenClicked { [weak self] in
-            self?.split.showsContent = true
             if let waits {
                 app.open(waits)
-            } else if Self.task?.id != c.id {
-                app.send("openTask", ["id": .string(c.id)])
+            } else {
+                self?.open(c.id)
             }
         }
         if isNews { content.light() }

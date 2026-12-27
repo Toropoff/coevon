@@ -98,6 +98,31 @@ fn exercise(convert: bool) {
     assert!(c.commit_and_merge(&task, &confirmed).is_err());
     assert_eq!(git::text(&main, &["rev-parse", "HEAD"]).unwrap(), task.base);
     fs::remove_file(main.join("draft")).unwrap();
+    if !convert {
+        // An unfinished merge with an identical tree changes neither HEAD
+        // nor the accepted files. A regular commit would finish that merge.
+        let other = git::text(
+            &main,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"],
+        )
+        .unwrap();
+        for repo in [&task.repo, &main] {
+            git::run(repo, &["merge", "--no-ff", "--no-commit", &other]).unwrap();
+            let result = c.commit_and_merge(&task, &confirmed);
+            assert_eq!(
+                git::text(&task.repo, &["rev-parse", "HEAD"]).unwrap(),
+                task.base,
+                "{result:?}"
+            );
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(
+                git::text(repo, &["rev-parse", "MERGE_HEAD"]).unwrap(),
+                other
+            );
+            assert_eq!(git::text(&main, &["rev-parse", "HEAD"]).unwrap(), task.base);
+            git::run(repo, &["merge", "--abort"]).unwrap();
+        }
+    }
     let outcome = c.commit_and_merge(&task, &confirmed).unwrap();
     if convert {
         assert!(

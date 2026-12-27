@@ -109,7 +109,7 @@ pub(crate) fn check_checkout(
     check_branch(main, target, expected)?;
     let paths = dirty_paths(main)?;
     if paths.is_empty() {
-        Ok(())
+        git::ensure_idle(main).map_err(CheckoutError::Git)
     } else {
         Err(CheckoutError::Dirty(paths))
     }
@@ -117,17 +117,7 @@ pub(crate) fn check_checkout(
 
 pub(crate) fn dirty_paths(repo: &Path) -> Result<Vec<String>, String> {
     // Disable rename pairing to give each NUL-delimited status record one path.
-    let status = git::run(
-        repo,
-        &[
-            "-c",
-            "status.renames=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-        ],
-    )?;
+    let status = git::porcelain_status(repo)?;
     Ok(status
         .split(|b| *b == 0)
         .filter_map(|line| line.get(3..))
@@ -180,7 +170,7 @@ pub(crate) fn fast_forward(
     tip: &str,
 ) -> Result<(), CheckoutError> {
     check_checkout(main, target, base)?;
-    git::run(main, &["merge", "--ff-only", tip])?;
+    git::fast_forward(main, tip)?;
     Ok(())
 }
 pub(crate) fn content(
@@ -230,6 +220,7 @@ impl Coordinator {
         {
             return Err(say("integration-task-target-branch-or", &[]));
         }
+        git::ensure_idle(&w.repo)?;
         let expected = w.snapshot()?;
         if receipt.snapshot != expected
             && !receipt
@@ -311,13 +302,7 @@ impl Coordinator {
             });
         }
         let bytes = content(&w.repo, &live.files)?;
-        let mut add = vec!["--literal-pathspecs", "add", "--all", "--"];
-        add.extend(live.files.iter().map(String::as_str));
-        let dirty = !git::run(
-            &w.repo,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        )?
-        .is_empty();
+        let dirty = !git::is_clean(&w.repo)?;
         let head = git::text(&w.repo, &["rev-parse", "HEAD"])?;
         if !git::command()
             .arg("-C")
@@ -333,17 +318,52 @@ impl Coordinator {
             if w.snapshot()? != live.snapshot {
                 return Err(say("integration-worktree-changed-before-committing", &[]));
             }
-            git::run(&w.repo, &add)?;
-            if !git::run(&w.repo, &["diff", "--name-only", "-z", "--"])?.is_empty()
+            w.stage_reviewed(&live.files)?;
+            if !git::run(
+                &w.repo,
+                &[
+                    "diff",
+                    "--ignore-submodules=none",
+                    "--name-only",
+                    "-z",
+                    "--",
+                ],
+            )?
+            .is_empty()
                 || w.changed_files()? != live.files
                 || content(&w.repo, &live.files)? != bytes
             {
                 return Err(say("integration-files-changed-after-staging", &[]));
             }
             let tree = git::text(&w.repo, &["write-tree"])?;
+            if self
+                .receipt
+                .as_ref()
+                .and_then(|r| r.accepted_tree.as_ref())
+                .is_some_and(|accepted| accepted.tree != tree)
+            {
+                return Err(say("integration-files-changed-after-staging", &[]));
+            }
+            git::ensure_idle(&w.repo)?;
             git::run(&w.repo, &["commit", "-m", &confirmed.message])?;
             let commit = git::text(&w.repo, &["rev-parse", "HEAD"])?;
-            if git::text(&w.repo, &["rev-parse", "HEAD^{tree}"])? != tree {
+            // A hook can leave the reviewed tree intact yet insert commits
+            // affecting other paths. The host requested exactly one child
+            // of the checked tip. Inspect the exact object we would merge.
+            let committed = git::text(
+                &w.repo,
+                &[
+                    "show",
+                    "--no-patch",
+                    "--no-notes",
+                    "--no-show-signature",
+                    "--no-decorate",
+                    "--format=%T %P",
+                    &commit,
+                    "--",
+                ],
+            )?;
+            if committed != format!("{tree} {head}") {
                 return Ok(MergeOutcome::CommittedOnly {
                     commit,
                     reason: say("integration-commit-hook-changed-content", &[]),
@@ -354,13 +374,8 @@ impl Coordinator {
             head
         };
         let post = (|| -> Result<(), String> {
-            if !git::run(
-                &w.repo,
-                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            )?
-            .is_empty()
-                || content(&w.repo, &live.files)? != bytes
-            {
+            git::ensure_idle(&w.repo)?;
+            if !git::is_clean(&w.repo)? || content(&w.repo, &live.files)? != bytes {
                 return Err(say("integration-committed-but-task-worktree", &[]));
             }
             // Checkout filters (including core.autocrlf) may materialize different bytes

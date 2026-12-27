@@ -64,6 +64,7 @@ impl Project {
             &w.main,
             &[
                 "diff",
+                "--ignore-submodules=none",
                 "--no-renames",
                 "--name-only",
                 "-z",
@@ -121,7 +122,6 @@ impl Project {
         if r.machine.phase == Phase::AwaitingConfirmation {
             check_checkout(&r.workspace.main, &r.workspace.target, &shown.base)
                 .map_err(checkout_error)?;
-            worktree::clean(&r.workspace.main).map_err(|e| format!("TEAM_CHECKOUT_DIRTY: {e}"))?;
             r.machine.phase = Phase::Merging;
             self.save(&r, "human", "mergeAuthorized", json!(shown))?;
         }

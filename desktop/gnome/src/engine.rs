@@ -76,7 +76,7 @@ pub async fn run(map: &str, args: &[String], input: Option<String>) -> Result<St
 /// Arguments from anything that reads as words.
 #[macro_export]
 macro_rules! args {
-    ($($a:expr),* $(,)?) => { vec![$(String::from($a)),*] };
+    ($($a:expr),* $(,)?) => { [$(String::from($a)),*] };
 }
 
 pub async fn query(map: &str, args: &[String]) -> Result<Value, String> {
@@ -92,7 +92,7 @@ async fn read(text: String) -> Result<Value, String> {
 }
 
 pub async fn load(map: &str, repo: Option<&str>) -> Result<MapData, String> {
-    let mut args = args!["export"];
+    let mut args = Vec::from(args!["export"]);
     if let Some(repo) = repo {
         args.extend(args!["--repo", repo]);
     }
@@ -127,14 +127,14 @@ pub struct NewModule {
 }
 pub async fn add_module(map: &str, m: &NewModule) -> Result<(), String> {
     // Each option and its value occupy one argument, including free text beginning with '-'.
-    let mut args = args![
+    let mut args = Vec::from(args![
         "add-module",
         format!("--id={}", m.id),
         format!("--name={}", m.name),
         format!("--kind={}", m.kind),
         format!("--group={}", m.group),
         format!("--what={}", m.what)
-    ];
+    ]);
     args.extend(m.code.iter().map(|c| format!("--code={c}")));
     args.extend(m.steps.iter().map(|s| format!("--step={s}")));
     run(map, &args, None).await.map(|_| ())

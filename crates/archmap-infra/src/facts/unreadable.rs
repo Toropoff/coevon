@@ -10,7 +10,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus},
     sync::{atomic::AtomicBool, LazyLock, Mutex},
     time::Duration,
 };
@@ -272,11 +272,8 @@ fn crashes(
         .args(["cli", "index_repository", "--args-file", "request.json"])
         .args(["--format", "json"])
         .env("CBM_CACHE_DIR", &cache)
-        .env("CBM_INDEX_SUPERVISOR", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = spawn_engine(command).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
+        .env("CBM_INDEX_SUPERVISOR", "0");
+    let mut child = spawn_engine(command, None).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
     let status = wait_for_engine(child.as_mut(), cancel, Duration::from_secs(120))?;
     Ok(crashed(&status))
 }

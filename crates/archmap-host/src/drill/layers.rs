@@ -78,6 +78,15 @@ pub(super) struct MapPart<'a> {
     pub root: String,
 }
 
+fn location_name(id: &str, title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() || title == id {
+        id.to_owned()
+    } else {
+        format!("{id} {title}")
+    }
+}
+
 impl MapPart<'_> {
     /// A map location's file, relative to the repository like the index's.
     fn file(&self, anchor_file: &str) -> String {
@@ -88,7 +97,7 @@ impl MapPart<'_> {
     }
     pub(super) fn step_label(&self, id: &str) -> String {
         self.node(id)
-            .map_or_else(|| id.to_owned(), |n| format!("{} {}", n.id, n.title))
+            .map_or_else(|| id.to_owned(), |n| location_name(&n.id, &n.title))
     }
     /// The rules for which functions a step names are shared with a shared page (`map_code`).
     fn step_matches(
@@ -576,7 +585,7 @@ pub(super) fn label(map: &MapPart, target: &Value) -> String {
             .stages
             .iter()
             .find(|s| s.id == id)
-            .map_or_else(|| id.to_owned(), |s| format!("{} {}", s.id, s.name)),
+            .map_or_else(|| id.to_owned(), |s| location_name(&s.id, &s.name)),
         Some("module") => map
             .doc
             .modules

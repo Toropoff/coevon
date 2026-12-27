@@ -38,6 +38,67 @@ pub fn text(repo: &Path, args: &[&str]) -> Result<String, String> {
         .trim_end_matches(['\r', '\n'])
         .into())
 }
+/// Machine checks include every pending path, even when .gitmodules or
+/// personal display settings hide changes. Renames yield two literal paths.
+pub fn porcelain_status(repo: &Path) -> Result<Vec<u8>, String> {
+    run(
+        repo,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+            "-z",
+        ],
+    )
+}
+pub fn is_clean(repo: &Path) -> Result<bool, String> {
+    porcelain_status(repo).map(|paths| paths.is_empty())
+}
+/// A pending Git operation may have an unchanged tree and index. Its state
+/// lives in the current checkout's Git directory, including for linked worktrees.
+pub fn ensure_idle(repo: &Path) -> Result<(), String> {
+    let dir = PathBuf::from(text(repo, &["rev-parse", "--absolute-git-dir"])?);
+    for state in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "BISECT_START",
+    ] {
+        if dir.join(state).try_exists().map_err(|e| e.to_string())? {
+            return Err(crate::i18n::say(
+                "worktree-git-operation-in-progress",
+                &[("state", &state)],
+            ));
+        }
+    }
+    Ok(())
+}
+/// A clean status says nothing about ignored files. Let Git check for
+/// collisions while updating the checkout, including files created since
+/// confirmation. Local merge preferences must not stash or squash the update.
+pub fn fast_forward(repo: &Path, tip: &str) -> Result<(), String> {
+    ensure_idle(repo)?;
+    run(
+        repo,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-squash",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--quiet",
+            "--",
+            tip,
+        ],
+    )?;
+    Ok(())
+}
 /// The enclosing checkout of a canonical directory, or the directory itself outside Git.
 pub fn checkout_root(dir: &Path) -> Result<PathBuf, String> {
     match text(dir, &["rev-parse", "--show-toplevel"]) {
@@ -49,10 +110,60 @@ pub fn checkout_root(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 pub fn digest_file(path: &Path) -> Result<String, String> {
+    digest_file_until(path, || false)
+}
+
+/// Stop between chunks of a large file. Only a complete read can yield a digest.
+pub(crate) fn digest_file_until(
+    path: &Path,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<String, String> {
+    const CHUNK: u64 = 256 * 1024;
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
-    io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
-    Ok(format!("sha256:{:x}", h.finalize()))
+    loop {
+        let n = io::copy(&mut f.by_ref().take(CHUNK), &mut h).map_err(|e| e.to_string())?;
+        if cancelled() {
+            return Err("CANCELLED".into());
+        }
+        if n < CHUNK {
+            return Ok(format!("sha256:{:x}", h.finalize()));
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_file_read_never_yields_a_partial_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("large");
+    for len in [0, 256 * 1024, 512 * 1024 + 11] {
+        let data = vec![42; len];
+        std::fs::write(&file, &data).unwrap();
+        assert_eq!(
+            digest_file(&file).unwrap(),
+            format!("sha256:{:x}", Sha256::digest(&data))
+        );
+    }
+    let mut checks = 0;
+    let result = digest_file_until(&file, || {
+        checks += 1;
+        checks == 2
+    });
+    assert_eq!(result.unwrap_err(), "CANCELLED");
+    assert_eq!(checks, 2);
+}
+/// The owner-execute bit Git tracks on Unix, including before staging.
+pub fn executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -116,7 +227,16 @@ impl Identity {
                     {
                         return Err("WORKSPACE_MISMATCH: path escaped checkout".into());
                     }
-                    frame(&mut hash, b"file");
+                    // Git tracks owner-execute on Unix. An unstaged chmod must
+                    // invalidate a review even when all bytes are identical.
+                    frame(
+                        &mut hash,
+                        if executable(&md) {
+                            b"executable"
+                        } else {
+                            b"file"
+                        },
+                    );
                     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
                     let mut contents = Sha256::new();
                     let mut buf = [0; 32768];
@@ -138,4 +258,33 @@ impl Identity {
             fingerprint: format!("sha256:{:x}", hash.finalize()),
         })
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unstaged_executable_bit_is_part_of_the_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    run(repo, &["init", "-q"]).unwrap();
+    let path = repo.join("run.sh");
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    run(repo, &["add", "run.sh"]).unwrap();
+    run(
+        repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    )
+    .unwrap();
+    let before = Identity::capture(repo).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(before, Identity::capture(repo).unwrap());
 }

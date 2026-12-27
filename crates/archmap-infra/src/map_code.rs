@@ -46,11 +46,34 @@ pub fn root_of(ws: &Workspace) -> String {
         .unwrap_or_default()
 }
 
+/// Use the reader's slash spelling even for maps written on another OS.
+/// Remove only current-directory segments. Never fold a parent traversal
+/// into the name of a different file, or strip a leading root separator.
+fn slash_path(path: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let path = if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
+    if path.split('/').any(|part| part == ".") {
+        Cow::Owned(
+            path.split('/')
+                .filter(|p| *p != ".")
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    } else {
+        path
+    }
+}
+
 /// A file as the map writes it (relative to the code root), relative to the repository like the index's and Git's.
 pub fn in_repo(root: &str, file: &str) -> String {
-    let file = file.trim().replace('\\', "/");
-    if root.is_empty() || root == "." {
-        file
+    let file = slash_path(file.trim());
+    let root = slash_path(root);
+    if root.is_empty() {
+        file.into_owned()
     } else {
         format!("{}/{file}", root.trim_end_matches('/'))
     }
@@ -58,13 +81,17 @@ pub fn in_repo(root: &str, file: &str) -> String {
 
 /// A repository-relative file as the map writes it.
 pub fn in_map(root: &str, file: &str) -> String {
-    if root.is_empty() || root == "." {
-        return file.to_owned();
+    let root = slash_path(root);
+    let file = slash_path(file);
+    if !root.is_empty() {
+        if let Some(inside) = file
+            .strip_prefix(root.trim_end_matches('/'))
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            return inside.to_owned();
+        }
     }
-    file.strip_prefix(root.trim_end_matches('/'))
-        .and_then(|rest| rest.strip_prefix('/'))
-        .unwrap_or(file)
-        .to_owned()
+    file.into_owned()
 }
 
 /// The functions one of a step's code locations names. A draft can remember which of several bodies the step actually
@@ -77,7 +104,7 @@ pub fn step_matches(
     anchor: &str,
 ) -> Result<Vec<Function>, String> {
     let (file, name) = split_anchor(anchor);
-    let mut found = g.find(&in_repo(root, file), name)?;
+    let mut found = g.find(&in_repo(root, file), name.trim())?;
     let chosen = node
         .extra
         .get("code_lines")
@@ -129,8 +156,8 @@ pub fn is_test(f: &Function) -> bool {
 /// file gives the step every function in it, after the steps that name the function itself. Steps keep the map's order.
 #[derive(Clone, Debug, Default)]
 pub struct Owners {
-    /// By file and name, as the index has them.
-    named: HashMap<(String, String), Vec<String>>,
+    /// Overloads can share both their qualified name and index key.
+    named: HashMap<(String, String, u64), Vec<String>>,
     /// Files a step names whole.
     files: HashMap<String, Vec<String>>,
 }
@@ -142,12 +169,14 @@ impl Owners {
         for node in doc.nodes() {
             for anchor in &node.code {
                 let (file, name) = split_anchor(anchor);
-                let file = in_repo(root, file);
                 if name.trim().is_empty() {
-                    push(out.files.entry(file).or_default(), &node.id);
+                    push(out.files.entry(in_repo(root, file)).or_default(), &node.id);
                 } else {
-                    for f in g.find(&file, name.trim())? {
-                        push(out.named.entry((f.file, f.name)).or_default(), &node.id);
+                    for f in step_matches(g, root, node, anchor)? {
+                        push(
+                            out.named.entry((f.file, f.name, f.line)).or_default(),
+                            &node.id,
+                        );
                     }
                 }
             }
@@ -159,7 +188,7 @@ impl Owners {
     pub fn of(&self, f: &Function) -> Vec<String> {
         let mut out = self
             .named
-            .get(&(f.file.clone(), f.name.clone()))
+            .get(&(f.file.clone(), f.name.clone(), f.line))
             .cloned()
             .unwrap_or_default();
         for step in self.of_file(&f.file) {
@@ -232,6 +261,11 @@ mod tests {
         // Named by A2, and in a file A1 names whole.
         assert_eq!(owners.of(&f("log", "src/util.py")), ["A2", "A1"]);
         assert_eq!(owners.of_file("src/util.py"), ["A1"]);
+        assert_eq!(in_repo("./src/", "./api/a.py"), "src/api/a.py");
+        assert_eq!(in_repo(r".\src\api", r".\a.py"), "src/api/a.py");
+        assert_eq!(in_map(r".\src\", "src/api/a.py"), "api/a.py");
+        assert_eq!(in_map("src", "src-other/file.rs"), "src-other/file.rs");
+        assert_eq!(in_repo("src", "../private.py"), "src/../private.py");
         assert_eq!(in_repo("src", "a\\b.py"), "src/a/b.py");
         assert_eq!(in_map("src", "src/a/b.py"), "a/b.py");
     }
@@ -251,6 +285,9 @@ mod tests {
         }))
         .unwrap();
         let nodes: Vec<_> = doc.nodes().collect();
+        let owners = Owners::of_map(&doc, "src", &fake).unwrap();
+        assert_eq!(owners.of(&at(10)), ["A2"]);
+        assert_eq!(owners.of(&at(40)), ["A1", "A2"]);
         let lines = |n| {
             step_functions(&fake, "src", n)
                 .unwrap()

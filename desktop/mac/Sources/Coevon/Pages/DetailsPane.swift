@@ -131,11 +131,14 @@ import Foundation
     private static func neighbours(_ d: MapData, _ id: String) -> View {
         func side(_ s: Step?, _ label: String, _ none: String) -> View {
             let label = tr(label)
-            let name = s.map { "\(data($0.id)) \(data($0.title))" } ?? tr("neighbour-none")
+            let name = s.map { step in
+                let title = step.title.trimmed
+                return title.isEmpty || title == step.id ? data(step.id) : "\(data(step.id)) \(data(title))"
+            } ?? tr("neighbour-none")
             let b = Button().wear("row-button").grow().sensitive(s != nil)
             b.child = col(2, Kit.hint(label), Kit.text(name).oneLine())
             if let s { b.whenClicked { show(s.id) } }
-            return b.named(s.map { "\(label) \($0.id) \($0.title)" } ?? tr(none))
+            return b.named(s == nil ? tr(none) : "\(label) \(name)")
         }
         let (before, after) = d.around([id])
         let both = row(

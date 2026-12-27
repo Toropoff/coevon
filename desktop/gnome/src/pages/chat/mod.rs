@@ -53,7 +53,7 @@ pub struct Chat {
     strips: RefCell<HashMap<i32, Rc<Tags>>>,
     live: RefCell<Option<turn::Live>>,
     said: RefCell<HashMap<i32, String>>,
-    saved: RefCell<String>,
+    pending: Cell<bool>,
     project: RefCell<Option<String>>,
     shown: RefCell<Option<Shown>>,
     was_live: Cell<bool>,
@@ -136,6 +136,7 @@ impl Chat {
             let a = app();
             let own = &a.pages().chat;
             if !own.filling.get() {
+                own.pending.set(true);
                 own.draft.restart();
             }
             own.show_send();
@@ -209,7 +210,7 @@ impl Chat {
             strips: Default::default(),
             live: Default::default(),
             said: Default::default(),
-            saved: Default::default(),
+            pending: Default::default(),
             project: Default::default(),
             shown: Default::default(),
             was_live: Default::default(),
@@ -243,15 +244,18 @@ impl Chat {
             b.set_active(m.0 == c.mode);
         }
         self.history.set_active(c.history);
-        let opened = a.host.get::<ProjectState>("project").map(|p| p.map);
+        let opened = c
+            .project_key
+            .clone()
+            .or_else(|| a.host.get::<ProjectState>("project").map(|p| p.identity()));
         let other = *self.project.borrow() != opened;
         *self.project.borrow_mut() = opened;
-        // What is being typed wins over an older draft that comes back.
-        if other || (c.draft != *self.saved.borrow() && self.input.text() == *self.saved.borrow()) {
-            self.input.set_text(&c.draft);
+        // A state echo does not confirm that the file was written.
+        if other {
+            self.pending.set(false);
         }
-        if other || self.input.text() == c.draft {
-            *self.saved.borrow_mut() = c.draft.clone();
+        if !self.pending.get() && self.input.text() != c.draft {
+            self.input.set_text(&c.draft);
         }
         self.input.set_placeholder(&tr!(match c.mode.as_str() {
             _ if c.feedback_to.is_some() => "chat-say-how-plan-should",
@@ -349,10 +353,10 @@ impl Chat {
 
     /// New words of a reply come in many times a second, and nothing else on screen depends on them.
     pub fn changed(&self) {
-        if let Some(l) = self.live.borrow().as_ref() {
-            if let Some(now) = state().and_then(|c| c.live) {
-                l.show(&now);
-            }
+        if let Some(l) = self.live.borrow().as_ref()
+            && let Some(now) = state().and_then(|c| c.live)
+        {
+            l.show(&now);
         }
     }
     pub fn has_draft(&self) -> bool {
@@ -360,16 +364,42 @@ impl Chat {
     }
     pub fn save_draft(&self) {
         self.draft.stop();
-        let text = self.input.text();
-        if state().is_none()
-            || text == *self.saved.borrow()
-            || !app().host.connected()
-            || self.sending.get()
-        {
-            return;
+        go(async {
+            app().pages().chat.save_now(true).await;
+        });
+    }
+    pub fn pending_draft(&self) -> bool {
+        self.pending.get()
+    }
+    pub fn accept_project(&self) {
+        self.pending.set(false);
+        self.refresh();
+    }
+    pub async fn save_now(&self, flush: bool) -> bool {
+        self.draft.stop();
+        if !self.pending.get() {
+            return true;
         }
-        *self.saved.borrow_mut() = text.clone();
-        app().send("chatDraft", json!({ "text": text }));
+        let Some(c) = state().filter(|_| app().host.connected() && !self.sending.get()) else {
+            return false;
+        };
+        let text = self.input.text();
+        let origin = self.project.borrow().clone();
+        if !app()
+            .ask(
+                "chatDraft",
+                json!({ "text": text, "projectKey": c.project_key, "flush": flush }),
+            )
+            .await
+            || origin != *self.project.borrow()
+            || text != self.input.text()
+        {
+            return false;
+        }
+        if flush {
+            self.pending.set(false);
+        }
+        true
     }
     pub fn selection_changed(&self) {
         if let Some(c) = state() {
@@ -427,22 +457,38 @@ impl Chat {
         self.follow.set(true);
         self.draft.stop();
         self.show_send();
-        if self.deliver(&c.mode, &text).await && self.input.text() == text {
-            self.saved.borrow_mut().clear();
+        let origin = self.project.borrow().clone();
+        if self.deliver(&c, &text).await
+            && self.input.text() == text
+            && origin == *self.project.borrow()
+        {
+            self.pending.set(false);
             self.filling.set(true);
             self.input.set_text("");
             self.filling.set(false);
         }
         self.sending.set(false);
+        if self.pending.get() {
+            self.draft.restart();
+        }
         self.show_send();
     }
-    async fn deliver(&self, mode: &str, text: &str) -> bool {
+    async fn deliver(&self, c: &ChatState, text: &str) -> bool {
         let a = app();
-        if *self.saved.borrow() != text {
-            if !a.ask("chatDraft", json!({ "text": text })).await {
+        let origin = self.project.borrow().clone();
+        if self.pending.get() || c.draft != text {
+            if !a
+                .ask(
+                    "chatDraft",
+                    json!({ "text": text, "projectKey": c.project_key, "flush": true }),
+                )
+                .await
+                || origin != *self.project.borrow()
+                || text != self.input.text()
+            {
                 return false;
             }
-            *self.saved.borrow_mut() = text.into();
+            self.pending.set(false);
         }
         let context = state().and_then(|c| c.context).unwrap_or_default();
         if context.problem.is_some_and(|p| !p.is_empty()) {
@@ -454,7 +500,7 @@ impl Chat {
                 secrets.push(i.label);
             }
         }
-        let mut request = json!({ "mode": mode, "text": text });
+        let mut request = json!({ "mode": c.mode, "text": text, "projectKey": c.project_key });
         if !secrets.is_empty() {
             if !a
                 .confirm(
@@ -467,6 +513,9 @@ impl Chat {
                 return false;
             }
             request["allowSecrets"] = true.into();
+        }
+        if origin != *self.project.borrow() || text != self.input.text() {
+            return false;
         }
         a.ask("sendChat", request).await
     }

@@ -1,10 +1,6 @@
 mod commands;
 mod proposals;
-use crate::{
-    Session,
-    project::{self, Prefs},
-    wake::Wake,
-};
+use crate::{Session, project, wake::Wake};
 use archmap_infra::agents::{self, Access, AgentEvent, Provider, RunMeter, RunUsage, Turn};
 use archmap_infra::context::{self, Manifest, Material};
 use archmap_infra::i18n::say;
@@ -51,8 +47,20 @@ pub struct Conversation {
     pub steps: Vec<String>,
     pub files: Vec<String>,
     pub saved_models: std::collections::BTreeMap<String, (String, String)>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, Value>,
 }
 impl Conversation {
+    // Replace just the editable message. Chat history can be very large.
+    fn swap_prompt(&mut self, other: &mut Self) {
+        use std::mem::swap;
+        swap(&mut self.draft, &mut other.draft);
+        swap(&mut self.steps, &mut other.steps);
+        swap(&mut self.files, &mut other.files);
+        swap(&mut self.feedback_to, &mut other.feedback_to);
+        swap(&mut self.session, &mut other.session);
+    }
+
     pub fn select_provider(&mut self, name: &str) {
         if !self.provider.is_empty() && !self.model.is_empty() {
             self.saved_models.insert(
@@ -70,7 +78,7 @@ impl Conversation {
         self.effort = effort;
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Exchange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RunUsage>,
@@ -99,6 +107,8 @@ pub struct Exchange {
     pub evidence: Vec<String>,
     #[serde(default)]
     pub plan: Option<archmap_core::business::BusinessProposal>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, Value>,
 }
 
 fn read_turns<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Exchange>, D::Error> {
@@ -312,10 +322,11 @@ pub fn tick(s: &mut Session) {
         s.persist();
     } else {
         let path = project::settings_path();
-        let write = project::load_settings(&path).and_then(|all| {
-            let mut prefs = all.get(&a.key).cloned().unwrap_or_else(Prefs::default);
-            prefs.chat.turns.push(rec);
-            project::save_settings(&path, &a.key, &prefs)
+        // The reply can finish after the user has switched maps. Append
+        // under the same lock as a foreground save, including the read.
+        let write = project::update_settings(&path, &a.key, |row| {
+            row.get_or_insert_default().chat.turns.push(rec);
+            Ok(())
         });
         if let Err(e) = write {
             s.error = e.to_string();
@@ -387,7 +398,17 @@ fn selected_files(state: &Conversation, prompt: &str) -> Vec<String> {
     files
 }
 
-fn material(p: &project::Project, state: &Conversation, files: &[String]) -> Material {
+fn material(
+    p: &project::Project,
+    prefs: &project::Prefs,
+    state: &Conversation,
+    files: &[String],
+) -> Material {
+    if let Err(problem) = p.check_targets(prefs, &state.steps) {
+        let mut unavailable = Material::default();
+        unavailable.manifest.problem = Some(problem);
+        return unavailable;
+    }
     context::build(&p.doc, &p.details, &state.steps, files, |name| {
         attachment(&p.repo, name)
     })
@@ -396,7 +417,8 @@ fn material(p: &project::Project, state: &Conversation, files: &[String]) -> Mat
 pub fn refresh_context(s: &mut Session) {
     if let Some(p) = &s.project {
         let state = &s.prefs.chat;
-        s.chat.context = material(p, state, &selected_files(state, &state.draft)).manifest;
+        s.chat.context =
+            material(p, &s.prefs, state, &selected_files(state, &state.draft)).manifest;
     }
 }
 
@@ -424,7 +446,7 @@ fn start(
         p.doc.project
     );
     let selected = selected_files(state, &prompt);
-    let material = material(p, state, &selected);
+    let material = material(p, &s.prefs, state, &selected);
     match material.for_send(allow_secrets) {
         Ok(body) => message.push_str(body),
         Err(reason) => {
@@ -495,6 +517,7 @@ fn start(
         failed: false,
         evidence: material.evidence,
         plan: None,
+        extra: Default::default(),
     };
     record.assign_identity(state);
     let (tx, rx) = mpsc::channel();
@@ -572,9 +595,10 @@ impl Panel {
 }
 
 pub fn send(s: &mut Session, mode: Mode, text: &str, allow_secrets: bool) -> Result<(), String> {
+    let previous = (s.chat.mode, s.chat.page);
     s.chat.mode = mode;
     s.chat.page = 0;
-    start(
+    let result = start(
         s,
         text.trim(),
         allow_secrets,
@@ -594,11 +618,96 @@ pub fn send(s: &mut Session, mode: Mode, text: &str, allow_secrets: bool) -> Res
                 agents::run_turn(turn, message, stop, sink)
             }
         },
-    )
+    );
+    if result.is_err() {
+        (s.chat.mode, s.chat.page) = previous;
+    }
+    result
+}
+
+pub fn stop_current(s: &Session) {
+    if let (Some(project), Some(active)) = (&s.project, &s.chat.active)
+        && project.key == active.key
+    {
+        s.chat.stop();
+    }
+}
+
+/// Prepare the selection, optional function attachment and proposed question
+/// as one operation. This never sends a message or starts an agent.
+pub fn ask_about(
+    s: &mut Session,
+    mode: Mode,
+    mut steps: Vec<String>,
+    text: Option<String>,
+    file: Option<String>,
+) -> Result<(), String> {
+    let p = s
+        .project
+        .as_ref()
+        .ok_or_else(|| say("hchat-open-map", &[]))?;
+    let c = &s.prefs.chat;
+    if s.chat.active.as_ref().is_some_and(|a| a.key == p.key) {
+        return Err(say("hostui-reply-being-written-ask", &[]));
+    }
+    let generated = text.is_some() || file.is_some();
+    if generated
+        && (mode != Mode::Ask
+            || c.feedback_to.is_some()
+            || !c.files.is_empty()
+            || !c.draft.is_empty()
+            || text.as_ref().is_none_or(|v| v.trim().is_empty()))
+    {
+        return Err(say("guide-keep-draft", &[]));
+    }
+    let mut seen = std::collections::HashSet::new();
+    steps.retain(|id| seen.insert(id.clone()));
+    if (steps.is_empty() && file.is_none()) || steps.iter().any(|id| !p.details.contains_key(id)) {
+        return Err(say("calls-step-no-longer-on", &[]));
+    }
+    // A new requirement gets its own session, even if the last successful
+    // proposal has scrolled off the current page.
+    let fresh = mode == Mode::Business && c.latest_plan(c.session, mode).is_some();
+    let mut next = Conversation {
+        steps,
+        draft: text.unwrap_or_else(|| c.draft.clone()),
+        files: if generated || fresh {
+            file.into_iter().collect()
+        } else {
+            c.files.clone()
+        },
+        feedback_to: if fresh { None } else { c.feedback_to },
+        session: if fresh {
+            c.session.saturating_add(1)
+        } else {
+            c.session
+        },
+        ..Conversation::default()
+    };
+    let bindings = s.prefs.step_bindings.clone();
+    for id in &next.steps {
+        s.prefs.begin_selection(id);
+    }
+    let preview = material(p, &s.prefs, &next, &selected_files(&next, &next.draft)).manifest;
+    if generated && let Some(problem) = &preview.problem {
+        s.prefs.step_bindings = bindings;
+        return Err(problem.clone());
+    }
+    s.prefs.chat.swap_prompt(&mut next);
+    s.persist();
+    if let Err(e) = s.save_preferences() {
+        s.prefs.chat.swap_prompt(&mut next);
+        s.prefs.step_bindings = bindings;
+        return Err(e);
+    }
+    s.chat.context = preview;
+    s.chat.mode = mode;
+    s.chat.page = 0;
+    Ok(())
 }
 
 pub fn new_conversation(s: &mut Session) {
-    s.chat.stop();
+    stop_current(s);
     let c = &mut s.prefs.chat;
     c.session = c.session.saturating_add(1);
     c.steps.clear();
@@ -772,6 +881,10 @@ pub fn view(s: &Session) -> Value {
     };
     let live = s.chat.active.as_ref().filter(|active| active.key == p.key);
     json!({
+        // Two checkouts can have identical (even empty) chat state. Still
+        // announce a new binding so a delayed draft cannot cross projects.
+        "projectKey": p.key,
+        "busy": s.chat.busy(),
         "mode": s.chat.mode,
         "history": s.chat.history,
         "provider": provider,
@@ -1039,6 +1152,40 @@ mod tests {
             "user": "需求", "response": "答复", "model": "fixture", "actual": "fixture"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn starting_another_projects_conversation_does_not_cancel_an_invisible_reply() {
+        let temp = tempfile::tempdir().unwrap();
+        let map = temp.path().join("map.json");
+        std::fs::write(&map, r#"{"stages":[]}"#).unwrap();
+        let mut s = Session::new(Wake::channel().2);
+        let original = project::Project::open(&map).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.chat.active = Some(Active {
+            rx: mpsc::channel().1,
+            cancel: cancel.clone(),
+            project: original.path.clone(),
+            key: original.key.clone(),
+            repo: original.repo.clone(),
+            record: exchange(Mode::Ask, 0, false),
+            now: String::new(),
+            started_at: 1,
+        });
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        s.project = Some(project::Project::open_bound(&map, Some(&other)).unwrap());
+        s.prefs.ensure_model();
+        let hidden = view(&s);
+        assert!(hidden["live"].is_null());
+        assert_eq!(hidden["busy"], true);
+        new_conversation(&mut s);
+        stop_current(&s);
+        assert!(!cancel.load(Ordering::Acquire));
+        s.project = Some(original);
+        assert!(view(&s)["live"].is_object());
+        stop_current(&s);
+        assert!(cancel.load(Ordering::Acquire));
     }
 
     #[test]

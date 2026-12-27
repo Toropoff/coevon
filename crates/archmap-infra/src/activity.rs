@@ -75,16 +75,45 @@ fn err(e: impl ToString) -> String {
     e.to_string()
 }
 pub fn resolved(path: &Path) -> Result<PathBuf, String> {
-    if path.try_exists().map_err(err)? {
-        return dunce::canonicalize(path).map_err(err);
-    }
-    if fs::symlink_metadata(path).is_ok() {
-        return Err("事件目录包含失效的链接".into());
+    // Inspect the entry once, without following links. A second window may
+    // create a missing directory between an existence check and a stat.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            return dunce::canonicalize(path).map_err(|error| {
+                if metadata.file_type().is_symlink() && error.kind() == std::io::ErrorKind::NotFound
+                {
+                    "事件目录包含失效的链接".into()
+                } else {
+                    err(error)
+                }
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(err(error)),
     }
     let parent = path.parent().ok_or("事件目录需要绝对路径")?;
     let name = path.file_name().ok_or("无效事件目录")?;
     Ok(resolved(parent)?.join(name))
 }
+
+#[cfg(test)]
+#[test]
+fn resolving_future_directories_agrees_with_their_created_location() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nested = tmp.path().join("data/maps/repo");
+    let expected = resolved(&nested).unwrap();
+    assert!(!nested.exists());
+    fs::create_dir_all(&nested).unwrap();
+    assert_eq!(resolved(&nested).unwrap(), expected);
+    assert_eq!(dunce::canonicalize(&nested).unwrap(), expected);
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("dangling");
+        std::os::unix::fs::symlink(tmp.path().join("absent"), &link).unwrap();
+        assert!(resolved(&link.join("maps")).is_err());
+    }
+}
+
 pub fn inside(path: &Path, root: &Path) -> bool {
     if cfg!(windows) {
         return Path::new(&path.to_string_lossy().to_lowercase())
@@ -140,14 +169,33 @@ impl Journal {
         })
     }
     pub fn module_evidence(&self, module: &str) -> Result<Vec<Value>, String> {
-        self.filtered_events(0, Some(module))
+        self.filtered_events(0, Some(module), false)
     }
     pub fn events(&self, after: i64) -> Result<Vec<Value>, String> {
-        self.filtered_events(after, None)
+        self.filtered_events(after, None, false)
     }
-    fn filtered_events(&self, after: i64, module: Option<&str>) -> Result<Vec<Value>, String> {
-        if !self.database.is_file() {
-            return Ok(vec![]);
+    /// The latest event for this map and checkout, without decoding the
+    /// whole history just to check if the map is still untouched.
+    pub fn latest_event(&self) -> Result<Option<Value>, String> {
+        Ok(self.filtered_events(0, None, true)?.pop())
+    }
+    fn filtered_events(
+        &self,
+        after: i64,
+        module: Option<&str>,
+        latest: bool,
+    ) -> Result<Vec<Value>, String> {
+        match fs::metadata(&self.database) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err("活动记录路径不是文件".into()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&self.database)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(vec![])
+            }
+            Err(e) => return Err(err(e)),
         }
         if inside(&resolved(&self.database)?, &self.repo) {
             return Err("事件目录必须在工作区外".into());
@@ -171,7 +219,11 @@ impl Journal {
         if module.is_some() {
             query.push_str(" AND json_extract(body,'$.kind')='module_evidence' AND json_extract(body,'$.data.module')=?3");
         }
-        query.push_str(" ORDER BY seq");
+        query.push_str(if latest {
+            " ORDER BY seq DESC LIMIT 1"
+        } else {
+            " ORDER BY seq"
+        });
         let mut statement = db.prepare(&query).map_err(err)?;
         let workspace = self.repo.to_str().ok_or("工作区路径需要 UTF-8")?;
         let mut rows = match module {

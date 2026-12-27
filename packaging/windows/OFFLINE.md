@@ -30,7 +30,9 @@ $manager='D:\Applications\Coevon\Coevon.exe'
 & $manager launch
 ```
 
-To update, extract the new ZIP into a fresh staging directory and invoke its installer with the same root. `rollback` verifies and reactivates the previous installed release. Running sessions keep using the executables they opened; restart to see the selected release.
+To update, extract the new ZIP into a fresh staging directory and invoke its installer with the same root. When selecting a rollback target, the new installer checks the active release first. If that release is damaged, it reports the failure and keeps the last verified fallback when available. `rollback` checks the target again before switching.
+
+Use the extracted installer with the same root and the `verify` command to check the active files and existing entry points without changing them. An installation with a `bin` directory needs both the desktop launcher and the command. Running `install` again restores missing entries and leaves existing files in place. Running sessions keep using the executables they opened; restart to see the selected release.
 
 ```powershell
 .\coevon-install.exe --root D:\Applications\Coevon install --expected-manifest-sha256 <release-manifest-digest>

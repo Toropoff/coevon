@@ -43,14 +43,18 @@ final class TraceTests: XCTestCase {
         for (code, _) in Words.languages {
             Words.set(code)
             let text = try! String(contentsOf: Words.folder.appendingPathComponent("\(code).ftl"), encoding: .utf8)
-            let all = text.components(separatedBy: "\n")
+            let all = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
             for (i, line) in all.enumerated() {
-                guard let eq = line.range(of: " ="), !line.hasPrefix(" "), !line.hasPrefix("#") else { continue }
+                guard let first = line.first, first.isASCII, first.isLetter, let eq = line.range(of: " =") else { continue }
                 let id = String(line[..<eq.lowerBound])
                 // Said for the system the program runs on.
                 if ["menu-reveal", "tasks-open-in-file-explorer"].contains(id) { continue }
-                let body = all[i...].prefix { !$0.isEmpty }.joined(separator: "\n")
-                let names = Set(body.components(separatedBy: "$").dropFirst().map { String($0.prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) })
+                // Adjacent Fluent messages need no intervening blank line.
+                let more = all[(i + 1)...].prefix { $0.isEmpty || $0.hasPrefix(" ") || $0.hasPrefix("\t") || $0.hasPrefix("}") }
+                let body = ([line] + more).joined(separator: "\n")
+                let names = Set(body.components(separatedBy: "$").dropFirst().map {
+                    String($0.prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+                }.filter { !$0.isEmpty })
                 for k in names.isEmpty ? [0] : [0, 1, 2, 3, 11, 21, 100, 1_000_000] {
                     out("say \(code) \(id) \(k)", Words.say(id, names.map { (key: $0, value: k as any Filling) }))
                 }

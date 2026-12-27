@@ -10,8 +10,12 @@ use std::{
 
 pub struct Watcher {
     updates: mpsc::Receiver<(String, Result<Project, String>)>,
+    proposal: mpsc::Receiver<()>,
     _shutdown: mpsc::Sender<()>,
 }
+
+const POLL_INTERVAL: Duration = Duration::from_millis(650);
+const VERIFY_INTERVAL: Duration = Duration::from_secs(12);
 
 #[derive(Clone, PartialEq)]
 struct Stamp {
@@ -40,6 +44,10 @@ fn changed(
 }
 
 impl Watcher {
+    pub fn proposal_changed(&self) -> bool {
+        self.proposal.try_recv().is_ok()
+    }
+
     fn start(p: &Project, wake: Wake) -> Self {
         let (stop_tx, stop_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
@@ -48,25 +56,29 @@ impl Watcher {
         let mut rev = p.revision.clone();
         // A map update an agent hands in beside the map wakes the host too; the session reads it.
         let proposal = archmap_infra::map_update::proposal_path(&path);
+        // The initial signal covers a proposal which was already there.
+        // One later signal is enough, since the receiver reads current bytes.
+        let mut previous_update = stamp(&proposal);
+        let (notify, pending) = mpsc::sync_channel(1);
+        let _ = notify.try_send(());
         std::thread::spawn(move || {
             let mut previous_stamp = None;
-            let mut previous_update = stamp(&proposal);
             let mut last_hash = Instant::now();
             let mut last_error = None;
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                stop_rx.recv_timeout(Duration::from_millis(650))
-            {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(POLL_INTERVAL) {
                 let update = stamp(&proposal);
-                if update != previous_update {
+                // A proposal can change without a new size or timestamp,
+                // just like the map. Recheck even in an otherwise idle host.
+                let verify = last_hash.elapsed() >= VERIFY_INTERVAL;
+                if update != previous_update || (verify && update.is_some()) {
                     previous_update = update;
-                    wake.now();
+                    if notify.try_send(()).is_ok() {
+                        wake.now();
+                    }
                 }
                 let now = stamp(&path);
                 // Some editors preserve both size and mtime. Periodically check bytes even then.
-                if now == previous_stamp
-                    && last_error.is_none()
-                    && last_hash.elapsed() < Duration::from_secs(12)
-                {
+                if now == previous_stamp && last_error.is_none() && !verify {
                     continue;
                 }
                 previous_stamp = now;
@@ -98,9 +110,16 @@ impl Watcher {
         });
         Self {
             updates: rx,
+            proposal: pending,
             _shutdown: stop_tx,
         }
     }
+}
+
+// A reload carries the current drafts, task list and other per-checkout state
+// forward. Only an explicit project open is allowed to change that binding.
+fn same_workspace(current: &Project, next: &Project) -> bool {
+    current.key == next.key && current.repo == next.repo && current.source == next.source
 }
 
 pub fn poll(s: &mut Session) {
@@ -121,8 +140,7 @@ pub fn poll(s: &mut Session) {
     match update {
         Err(e) => s.notice = say("map-watch-outside-change-can-t", &[("e", &e)]),
         Ok(next) => {
-            if next.key != current.key || next.repo != current.repo || next.source != current.source
-            {
+            if !same_workspace(current, &next) {
                 s.error = say("map-watch-outside-change-switched-map", &[]);
                 return;
             }
@@ -131,8 +149,7 @@ pub fn poll(s: &mut Session) {
             }
             let evidence = s.decision_evidence.load_main(&next);
             crate::checks::discard_trial(s);
-            s.project = Some(next);
-            crate::chat::refresh_context(s);
+            s.replace_map(next);
             s.notice = say("map-watch-loaded-map-changed-outside", &[]);
             if evidence.is_err() {
                 s.notice
@@ -149,14 +166,16 @@ pub fn reload(s: &mut Session) -> Result<(), String> {
         return Ok(());
     };
     let next = Project::open_bound(&current.path, current.requested_repo.as_deref())?;
+    if !same_workspace(current, &next) {
+        return Err(say("map-watch-outside-change-switched-map", &[]));
+    }
     if next.revision == current.revision {
         return Ok(());
     }
     let _ = s.decision_evidence.load_main(&next);
     crate::checks::discard_trial(s);
-    s.project = Some(next);
+    s.replace_map(next);
     s.watcher = None;
-    crate::chat::refresh_context(s);
     Ok(())
 }
 
@@ -164,6 +183,29 @@ pub fn reload(s: &mut Session) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_synchronous_reload_cannot_transfer_pending_edits_to_another_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("map.json");
+        fs::create_dir(tmp.path().join("other")).unwrap();
+        let write = |root: &str| {
+            let doc = json!({"project":"demo", "root":root, "stages":[]});
+            fs::write(&file, doc.to_string()).unwrap();
+        };
+        write(".");
+        let mut session = Session::new(Wake::channel().2);
+        let original = Project::open(&file).unwrap();
+        let source = original.source.clone();
+        session.project = Some(original);
+        session.prefs.chat.draft = "pending".into();
+        write("other");
+        assert!(reload(&mut session).is_err());
+        assert_eq!(session.project.as_ref().unwrap().source, source);
+        assert_eq!(session.prefs.chat.draft, "pending");
+        write(".");
+        reload(&mut session).unwrap();
+    }
+
     #[test]
     fn replacement_invalid_intermediate_and_return_to_original_bytes() {
         let temp = tempfile::tempdir().unwrap();

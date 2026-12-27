@@ -15,7 +15,7 @@ pub(super) fn conflict() -> String {
     say("guide-editor-conflict", &[])
 }
 
-pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
+fn check_path(path: &Path) -> Result<(), String> {
     if activity::resolved(path)? != path {
         return Err(invalid());
     }
@@ -24,6 +24,40 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
             return Err(invalid());
         }
     }
+    Ok(())
+}
+
+/// Check the actual handle before writing. A hard link to a project file can have a perfectly ordinary local name.
+pub(crate) fn open_append(path: &Path) -> Result<fs::File, String> {
+    check_path(path)?;
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(invalid());
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) || !scope::single_link(&file).unwrap_or(false) {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
+    read_bytes(path)?
+        .map(|bytes| {
+            if bytes.contains(&0) {
+                return Err(invalid());
+            }
+            String::from_utf8(bytes).map_err(|_| invalid())
+        })
+        .transpose()
+}
+
+pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    check_path(path)?;
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Ok(m) if m.is_file() && m.len() <= LIMIT => {
@@ -31,14 +65,14 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
             if !scope::single_link(&f).map_err(|_| invalid())? {
                 return Err(invalid());
             }
-            let mut text = String::new();
+            let mut bytes = Vec::new();
             f.take(LIMIT + 1)
-                .read_to_string(&mut text)
+                .read_to_end(&mut bytes)
                 .map_err(|_| invalid())?;
-            if text.len() as u64 > LIMIT || text.contains('\0') {
+            if bytes.len() as u64 > LIMIT {
                 return Err(invalid());
             }
-            Ok(Some(text))
+            Ok(Some(bytes))
         }
         _ => Err(invalid()),
     }

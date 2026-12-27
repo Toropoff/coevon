@@ -25,7 +25,7 @@ public sealed partial class MainWindow
     readonly ChatPane chat;
     readonly SemaphoreSlim dialogs = new(1);
     // On the to-do and task pages the content comes first, so the pane starts closed there.
-    bool paneOnWork, paneOverlay, overlayOpen, closeConfirmed;
+    bool paneOnWork, paneOverlay, overlayOpen, closeConfirmed, checkingClose;
     string? hostRevision;
     CancellationTokenSource? overlayRead;
     FileSystemWatcher? activityWatch;
@@ -76,7 +76,10 @@ public sealed partial class MainWindow
 
     // ------------------------------------------------------------------ connection
 
-    async Task Connect()
+    Task? connecting;
+    Task Connect() => connecting is { IsCompleted: false } ? connecting : connecting = ConnectCore();
+
+    async Task ConnectCore()
     {
         try
         {
@@ -84,18 +87,31 @@ public sealed partial class MainWindow
             // The background service says its words in the window's language.
             if (Tr.Current != "zh-CN") await Quietly("setLanguage", new { code = Tr.Current });
             strip.ShowLost(null);
-            if (mapPath != null) await OpenInHost(mapPath);
+            if (mapPath != null)
+            {
+                await OpenInHost(mapPath);
+                if (chat.PendingDraft) await chat.SaveNowAsync();
+                if (todo.PendingEdits) await todo.SaveEditsAsync();
+            }
             // The map may have been shown before the background service was there to say how a new project stands.
             _ = RefreshTray();
         }
         catch (HostClient.HostError e) { strip.ShowLost(e.Message); }
     }
 
+    async Task<bool> SelectProject(string path, string? repo)
+    {
+        var previous = hostRevision;
+        hostRevision = null;
+        if (await Ask("openProject", new { map = path, repo })) return true;
+        hostRevision = previous;
+        return false;
+    }
+
     async Task OpenInHost(string path)
     {
         if (!Host.Connected) return;
-        hostRevision = null;
-        if (await Ask("openProject", new { map = path, repo = repoPath }) && path == mapPath)
+        if (await SelectProject(path, repoPath) && path == mapPath)
             hostRevision = Host.Get<ProjectState>("project")?.Revision;
         await ReadRecent();
     }
@@ -127,7 +143,7 @@ public sealed partial class MainWindow
                     RequirementMarks();
                 }
                 team.Refresh();
-                DrillForMap(project?.Map);
+                DrillForMap(project?.Identity);
                 ShowMapEmpty();
                 ShowDraft();
                 // The host saw the map change on disk. The first value only says what was opened.
@@ -135,11 +151,11 @@ public sealed partial class MainWindow
                 if (hostRevision != null && project != null) hostRevision = project.Revision;
                 // Another map, checkout or revision gets its activity read again, so 待你决定 matches what is open. Closing the
                 // project forgets what was shared, so reopening the same map shares again.
-                var shared = project == null ? null : $"{project.Map}|{project.Repo}|{project.Revision}";
+                (string Identity, string Revision)? shared = project == null ? null : (project.Identity, project.Revision);
                 if (shared != sharedRevision)
                 {
                     // What another project has waiting is not news about this one.
-                    if (shared?.Split('|')[0] != sharedRevision?.Split('|')[0]) { decisionsSeen = null; notified.Clear(); decisionsListed = null; }
+                    if (shared?.Identity != sharedRevision?.Identity) { decisionsSeen = null; notified.Clear(); decisionsListed = null; }
                     sharedRevision = shared;
                     lastActivity = null;
                     if (project != null) activityTimer.Restart();
@@ -270,7 +286,8 @@ public sealed partial class MainWindow
         }
     }
 
-    string? lastActivity, sharedRevision;
+    string? lastActivity;
+    (string Identity, string Revision)? sharedRevision;
 
     async Task ReadActivity()
     {
@@ -326,7 +343,15 @@ public sealed partial class MainWindow
 
     public async Task<bool> AddBaskets(IReadOnlyList<Basket> items)
     {
-        if (!await Ask("addBaskets", new { items = JsonSerializer.SerializeToElement(items, MapData.JsonOptions) })) return false;
+        if (Data is not { } map || Host.Get<ChatState>("chat")?.ProjectKey is not { } projectKey
+            || Host.Get<ProjectState>("project") is not { } project || !SamePath(map.Repo, project.Repo)
+            || !(SamePath(map.MapPath, project.Map) || SamePath(map.Doc.Map, project.Map)))
+        {
+            ShowMessage(Tr.T("guide-stale"), error: true);
+            return false;
+        }
+        if (!await Ask("addBaskets", new { projectKey, revision = map.Doc.Revision,
+            items = JsonSerializer.SerializeToElement(items, MapData.JsonOptions) })) return false;
         ShowMessage(Tr.T("hostui-added-do-list-in", ("host", Host.Get<TodoState>("todos")?.Items.Count ?? 0)));
         return true;
     }
@@ -334,10 +359,12 @@ public sealed partial class MainWindow
     public async Task AddToTodo()
     {
         if (Data == null || sel.Count == 0) return;
-        var note = State.Note;
-        var basket = new Basket { Ids = sel.ToList(), Action = State.Action, Goals = State.Goals.ToList(), Note = note };
-        // The note is cleared only once it is safely in the list, and only if nothing was typed meanwhile.
-        if (!await AddBaskets(new[] { basket }) || State.Note != note) return;
+        var origin = State;
+        var basket = new Basket { Ids = sel.ToList(), Action = origin.Action, Goals = origin.Goals.ToList(), Note = origin.Note };
+        // A delayed answer belongs to the original project and order.
+        if (!await AddBaskets(new[] { basket }) || !ReferenceEquals(State, origin)
+            || State.Note != basket.Note || State.Action != basket.Action
+            || !sel.SequenceEqual(basket.Ids) || !State.Goals.SequenceEqual(basket.Goals)) return;
         State.Note = "";
         details.SyncComposer();
         SaveState();
@@ -349,11 +376,9 @@ public sealed partial class MainWindow
 
     public async void OpenTask(string id)
     {
-        SetView("tasks");
-        if (Host.Get<TaskState>("task")?.Id != id) await Ask("openTask", new { id });
+        if (view != "tasks") SetView("tasks");
+        await tasks.OpenAsync(id);
     }
-
-    public bool HasChatDraft => chat.HasDraft;
 
     public async void OpenChat(string? mode = null)
     {
@@ -367,34 +392,39 @@ public sealed partial class MainWindow
     /// one conversation holds one requirement and its versions, so one that already has a proposal is set aside first. It stays
     /// in the history.
     /// </summary>
-    public async Task AskAbout(string mode)
+    public Task AskAbout(string mode) => Data is { } map && sel.Count > 0
+        ? FocusChat(map, mode, sel.ToList(), null, null) : Task.CompletedTask;
+
+    public Task<bool> PrepareQuestion(MapData map, IReadOnlyList<string> steps, string text, string? file = null) =>
+        FocusChat(map, "Ask", steps, text, file);
+
+    async Task<bool> FocusChat(MapData map, string mode, IReadOnlyList<string> steps, string? text, string? file)
     {
-        if (askingAbout || Data == null || sel.Count == 0 || Host.Get<ChatState>("chat") is not { } current) return;
-        // A reply being written keeps its conversation as it is: nothing about the page, mode or context changes under it.
-        if (current.Live != null)
+        if (askingAbout || Data != map) return false;
+        var current = Host.Get<ChatState>("chat");
+        var p = Host.Get<ProjectState>("project");
+        if (current?.ProjectKey is not { } projectKey || p == null || map.Doc.Revision != p.Revision
+            || !SamePath(map.Repo, p.Repo) || !(SamePath(map.MapPath, p.Map) || SamePath(map.Doc.Map, p.Map)))
         {
-            ShowMessage(Tr.T("hostui-reply-being-written-ask"));
+            ShowMessage(Tr.T("guide-stale"), error: true);
+            return false;
+        }
+        if (current.Live != null || text != null && (chat.HasDraft || current.Draft.Length > 0
+            || current.FeedbackTo != null || current.Files.Count != 0))
+        {
+            ShowMessage(Tr.T(current.Live != null ? "hostui-reply-being-written-ask" : "guide-keep-draft"));
             OpenChat();
-            return;
+            return false;
         }
         askingAbout = true;
         try
         {
-            var ids = sel.ToList();
-            if (!await Ask("chatPage", new { page = 0 }) || !await Ask("setChat", new { mode })) return;
-            var chat = Host.Get<ChatState>("chat");
-            if (chat == null) return;
-            if (mode == "Business" && chat.Turns.Any(t => t.Mode == "Business" && t.Current))
-            {
-                if (!await Ask("newChat") || !await Ask("setChat", new { mode })) return;
-                chat = Host.Get<ChatState>("chat");
-                if (chat == null) return;
-            }
-            foreach (var step in chat.Steps.Where(s => !ids.Contains(s)).ToList())
-                if (!await Ask("chatContext", new { removeStep = step })) return;
-            foreach (var id in ids.Where(i => !chat.Steps.Contains(i)).ToList())
-                if (!await Ask("chatContext", new { addStep = id })) return;
-            OpenChat(mode);
+            if (text == null && !await chat.SaveNowAsync()) return false;
+            if (Data != map || !await Ask("askAbout", new { projectKey, revision = map.Doc.Revision, mode, steps, text, file })
+                || Data != map || Host.Get<ChatState>("chat")?.ProjectKey != projectKey) return false;
+            if (text != null && steps.Count > 0) Select(steps);
+            OpenChat();
+            return true;
         }
         finally { askingAbout = false; }
     }
@@ -445,7 +475,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(PaneHost, overlay ? 0 : 2);
         Grid.SetColumnSpan(PaneHost, overlay ? 3 : 1);
         PaneHost.HorizontalAlignment = overlay ? HorizontalAlignment.Right : HorizontalAlignment.Stretch;
-        PaneHost.Width = overlay ? Math.Min(width, room - 24) : double.NaN;
+        PaneHost.Width = overlay ? Math.Clamp(room - 24, 0, width) : double.NaN;
         Canvas.SetZIndex(PaneHost, overlay ? 10 : 0);
         PaneBack.Style = Res.Style(overlay ? "PaneOverlayStyle" : "PaneStyle");
         PaneToggle.IsChecked = open;
@@ -608,15 +638,65 @@ public sealed partial class MainWindow
     async void OnRoles(object sender, RoutedEventArgs e) => await RolesDialog.ShowAsync(this);
     async void OnAgents(object sender, RoutedEventArgs e) => await AgentsDialog.ShowAsync(this);
 
+    async Task SaveBeforeClose()
+    {
+        if (!await todo.SaveEditsAsync() || !await chat.SaveNowAsync(flush: false))
+            throw new HostClient.HostError(Tr.T("window-state-unavailable"));
+        await Host.CallAsync("savePreferences");
+    }
+
     async void OnClosing(AppWindow sender, AppWindowClosingEventArgs e)
     {
+        if (closeConfirmed || options.Shot != null) return;
+        e.Cancel = true;
+        if (checkingClose) return;
+        checkingClose = true;
+        // A blocked openProject still owns the switch gate. Give it a
+        // bounded chance to finish before asking whether to leave.
+        var acquired = await mapSwitch.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            chat.IsEnabled = details.IsEnabled = todo.IsEnabled = false;
+            if (StoreState() is { } problem && !await DiscardState(problem)) return;
+            if (!acquired)
+            {
+                if (!await DiscardState(Tr.T("window-state-unavailable"))) return;
+            }
+            else if (!Host.Connected && (chat.PendingDraft || todo.PendingEdits))
+            {
+                if (!await DiscardState(Tr.T("host-background-service-isn-t-2"))) return;
+            }
+            else if (Host.Connected && mapPath != null)
+            {
+                try { await SaveBeforeClose().WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception failure) when (failure is HostClient.HostError or TimeoutException)
+                {
+                    var message = failure is TimeoutException ? Tr.T("window-state-unavailable") : failure.Message;
+                    if (!await DiscardState(message)) return;
+                }
+            }
+            if (await MayStopWork())
+            {
+                closeConfirmed = true;
+                DispatcherQueue.TryEnqueue(() => Close());
+            }
+        }
+        finally
+        {
+            if (!closeConfirmed && (acquired || mapSwitch.CurrentCount > 0)) chat.IsEnabled = details.IsEnabled = todo.IsEnabled = true;
+            if (acquired) mapSwitch.Release();
+            checkingClose = false;
+        }
+    }
+
+    async Task<bool> MayStopWork()
+    {
         var running = Host.Connected ? Host.Get<RunningState>("running")?.Tasks ?? [] : [];
-        var replying = Host.Connected && Host.Get<ChatState>("chat")?.Live != null;
+        var replying = Host.Connected && Host.Get<ChatState>("chat") is { Busy: true } or { Live: not null };
         var creating = Host.Get<CreatingState>("creating");
         var drafting = draftAside && Host.Connected &&
             (pendingDraftName != null || creating is { State: "reading" or "stopping" });
-        if (closeConfirmed || options.Shot != null || (running.Count == 0 && !replying && !drafting)) return;
-        e.Cancel = true;
+        if (running.Count == 0 && !replying && !drafting) return true;
         var what = running.Count > 0 ? Tr.T("hostui-still-running", ("count", running.Count)) : Tr.T("hostui-reply-still-being-written");
         var body = Tr.T("hostui-closing-stops-agents-first");
         if (drafting)
@@ -625,8 +705,6 @@ public sealed partial class MainWindow
             what = running.Count > 0 || replying ? string.Join(Tr.T("list-sep"), what, draft) : draft;
             body = (running.Count > 0 || replying ? body + "\n" : "") + Tr.T("hostui-closing-stops-draft");
         }
-        if (!await Confirm(Tr.T("hostui-close-anyway", ("what", what)), body, Tr.T("hostui-stop-close"))) return;
-        closeConfirmed = true;
-        Close();
+        return await Confirm(Tr.T("hostui-close-anyway", ("what", what)), body, Tr.T("hostui-stop-close"));
     }
 }

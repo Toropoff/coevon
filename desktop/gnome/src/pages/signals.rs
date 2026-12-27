@@ -163,7 +163,7 @@ impl Panel {
             self.message(&tr!("guide-trace-long"));
             return false;
         }
-        let mut argv = args!["--repo", self.map.repo(), "signals"];
+        let mut argv = Vec::from(args!["--repo", self.map.repo(), "signals"]);
         let window = self.commits.text();
         if !window.trim().is_empty() {
             let Some(n) = window

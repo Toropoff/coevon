@@ -24,11 +24,7 @@ fn references(ws: &Workspace, refs: &[String]) -> Result<(Vec<String>, Vec<Value
     };
     let mut codes = vec![];
     let mut values = vec![];
-    let clean = git::run(
-        &ws.repo,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )
-    .is_ok_and(|v| v.is_empty());
+    let clean = git::is_clean(&ws.repo).unwrap_or(false);
     let head = if clean {
         git::text(&ws.repo, &["rev-parse", "HEAD"]).ok()
     } else {

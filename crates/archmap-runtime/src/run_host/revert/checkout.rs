@@ -40,6 +40,7 @@ pub(super) fn target_head(w: &Worktree, files: &mut BTreeSet<String>) -> Result<
         files.extend(dirty);
         return Err(reason);
     }
+    git::ensure_idle(&w.main)?;
     git::text(&w.main, &["rev-parse", "HEAD"])
         .map_err(|_| say("revert-checkout-target-branch-s-current", &[]))
 }

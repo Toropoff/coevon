@@ -123,84 +123,83 @@ impl Strip {
                 _ => "entry-drafting-pill",
             })
         });
-        if let (Some(c), Some(pill)) = (&draft, &draft_pill) {
-            if !running.iter().any(|t| Some(&t.id) == picked.as_ref()) {
-                let busy = matches!(c.state.as_str(), "reading" | "stopping");
-                let name = c.name.clone().unwrap_or_default();
-                let buttons = row![4];
-                let words = if busy {
-                    buttons.append(&clock(c.started));
-                    buttons.append(&kit::ghost(
-                        "view-fullscreen-symbolic",
-                        &tr!("entry-show-progress"),
-                        || app().entry.expand(),
-                    ));
-                    let stop =
-                        kit::ghost("media-playback-stop-symbolic", &tr!("chat-stop"), || {
-                            app().entry.stop()
-                        });
-                    stop.set_sensitive(c.state != "stopping");
-                    buttons.append(&stop);
-                    if c.state == "stopping" {
-                        tr!("entry-stopping")
-                    } else {
-                        let stage = c
-                            .stage
-                            .as_ref()
-                            .map(|s| tr!(format!("entry-stage-{s}")))
-                            .unwrap_or_default();
-                        tr!("entry-drafting-what", name = name, stage = stage)
-                    }
+        if let (Some(c), Some(pill)) = (&draft, &draft_pill)
+            && !running.iter().any(|t| Some(&t.id) == picked.as_ref())
+        {
+            let busy = matches!(c.state.as_str(), "reading" | "stopping");
+            let name = c.name.clone().unwrap_or_default();
+            let buttons = row![4];
+            let words = if busy {
+                buttons.append(&clock(c.started));
+                buttons.append(&kit::ghost(
+                    "view-fullscreen-symbolic",
+                    &tr!("entry-show-progress"),
+                    || app().entry.expand(),
+                ));
+                let stop = kit::ghost("media-playback-stop-symbolic", &tr!("chat-stop"), || {
+                    app().entry.stop()
+                });
+                stop.set_sensitive(c.state != "stopping");
+                buttons.append(&stop);
+                if c.state == "stopping" {
+                    tr!("entry-stopping")
                 } else {
-                    let words = if c.state == "failed" {
-                        if c.retry {
-                            buttons.append(&kit::primary(
-                                "view-refresh-symbolic",
-                                &tr!("entry-read-again"),
-                                || app().entry.retry(),
-                            ));
-                        }
-                        c.problem
-                            .clone()
-                            .unwrap_or_else(|| tr!("entry-map-wasn-t-made"))
-                    } else {
+                    let stage = c
+                        .stage
+                        .as_ref()
+                        .map(|s| tr!(format!("entry-stage-{s}")))
+                        .unwrap_or_default();
+                    tr!("entry-drafting-what", name = name, stage = stage)
+                }
+            } else {
+                let words = if c.state == "failed" {
+                    if c.retry {
                         buttons.append(&kit::primary(
-                            "document-open-symbolic",
-                            &tr!("entry-open-map"),
-                            || go(async { app().entry.open_draft().await }),
+                            "view-refresh-symbolic",
+                            &tr!("entry-read-again"),
+                            || app().entry.retry(),
                         ));
-                        match &c.summary {
-                            Some(s) => tr!(
-                                "entry-draft-ready-what",
-                                name = name,
-                                stages = s.stages,
-                                steps = s.steps
-                            ),
-                            None => tr!("entry-draft-empty-what", name = name),
-                        }
-                    };
-                    let asked = c.asked;
-                    buttons.append(&kit::icon_button(
-                        "window-close-symbolic",
-                        &tr!("library-close"),
-                        move || app().entry.dismiss(asked),
-                    ));
-                    words
-                };
-                let tone = if busy {
-                    "accent"
-                } else if c.state == "failed" {
-                    "danger"
+                    }
+                    c.problem
+                        .clone()
+                        .unwrap_or_else(|| tr!("entry-map-wasn-t-made"))
                 } else {
-                    "success"
+                    buttons.append(&kit::primary(
+                        "document-open-symbolic",
+                        &tr!("entry-open-map"),
+                        || go(async { app().entry.open_draft().await }),
+                    ));
+                    match &c.summary {
+                        Some(s) => tr!(
+                            "entry-draft-ready-what",
+                            name = name,
+                            stages = s.stages,
+                            steps = s.steps
+                        ),
+                        None => tr!("entry-draft-empty-what", name = name),
+                    }
                 };
-                self.fill(
-                    self.switcher(tone, pill, &running, &waiting, None),
-                    kit::hint(&words).one_line(),
-                    buttons,
-                );
-                return;
-            }
+                let asked = c.asked;
+                buttons.append(&kit::icon_button(
+                    "window-close-symbolic",
+                    &tr!("library-close"),
+                    move || app().entry.dismiss(asked),
+                ));
+                words
+            };
+            let tone = if busy {
+                "accent"
+            } else if c.state == "failed" {
+                "danger"
+            } else {
+                "success"
+            };
+            self.fill(
+                self.switcher(tone, pill, &running, &waiting, None),
+                kit::hint(&words).one_line(),
+                buttons,
+            );
+            return;
         }
         if let Some(t) = running
             .iter()

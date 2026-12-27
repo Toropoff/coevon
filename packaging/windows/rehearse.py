@@ -15,6 +15,19 @@ def digest(path):
         return hashlib.file_digest(stream,"sha256").hexdigest()
 
 
+def capture(command, *, cwd=None, env=None, timeout=120):
+    # A desktop helper may outlive its launcher and inherit both output
+    # handles. On Windows, communicate() can wait for those pipes to close
+    # even after killing the launcher on timeout. Read regular files once
+    # the direct child exits, independent of any inherited handles.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(command, result.returncode, out.read(), err.read())
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("release_a",type=Path)
@@ -60,7 +73,7 @@ def main():
                 "cargo_dependencies_with_notices": len(dependencies),
             })
         def run(exe,root,*cmd,ok=True):
-            r=subprocess.run([exe,"--root",root,*cmd],capture_output=True)
+            r=capture([exe,"--root",root,*cmd])
             if (r.returncode==0)!=ok:raise RuntimeError(f"Unexpected rc={r.returncode}: {r.stderr.decode(errors='replace')}")
             return r.stdout.decode("utf8")
         a=manager(base/"a")
@@ -101,10 +114,9 @@ def main():
                      str(Path(__file__).with_name("desktop-smoke.ps1").resolve()),
                      str(mgr), str(root/"releases"/rows["b"]["manifest_sha256"]/"coevon-desktop.exe"),
                      str(fixture)]
-            result = subprocess.run(start, cwd=fixture.parent.parent, env=env, capture_output=True,
-                                    text=True, encoding="utf8", errors="replace", timeout=40)
+            result = capture(start, cwd=fixture.parent.parent, env=env, timeout=40)
             if result.returncode:
-                raise RuntimeError(result.stderr)
+                raise RuntimeError(result.stderr.decode("utf8", errors="replace"))
             rows["desktop"] = json.loads(result.stdout)
         run(mgr,root,"rollback")
         assert status()["current"]==rows["a"]["manifest_sha256"]

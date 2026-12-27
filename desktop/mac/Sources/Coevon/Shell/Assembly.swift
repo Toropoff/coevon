@@ -143,8 +143,12 @@ import CoevonCore
                 ? tr("assembly-source-more", ["name": c.name, "files": files, "count": c.files.count])
                 : tr("assembly-source-files", ["name": c.name, "files": files])
         }.joined(separator: tr("assembly-warning-sep"))
-        if said != sourcesSaid, !said.isEmpty { app.message(tr("assembly-source-changed", ["said": said]), problem: true) }
-        sourcesSaid = said
+        var warning = said.isEmpty ? "" : tr("assembly-source-changed", ["said": said])
+        if made.state == "ready", let problem = made.problem, !problem.isEmpty {
+            warning = warning.isEmpty ? problem : warning + "\n" + problem
+        }
+        if warning != sourcesSaid, !warning.isEmpty { app.message(warning, problem: true) }
+        sourcesSaid = warning
         guard made.state != "writing", isOrderAsked else { return }
         isOrderAsked = false
         guard made.state == "ready", let text = made.text else {
@@ -152,7 +156,10 @@ import CoevonCore
         }
         app.copy(text, tr("assembly-copied"))
         if !made.files.isEmpty {
-            go { await app.quietly("orderScope", ["files": JSON(made.files), "label": .string(tr("assembly-order-label"))]) }
+            let scope: JSON = [
+                "files": JSON(made.files), "revision": JSON(made.revision), "label": .string(tr("assembly-order-label")),
+            ]
+            go { await app.quietly("orderScope", scope) }
         }
     }
 
@@ -171,8 +178,9 @@ import CoevonCore
         }
     }
     static func undo(_ undo: Bool) {
+        guard let target else { return }
         go {
-            if let r = await app.call(undo ? "assemblyUndo" : "assemblyRedo") {
+            if let r = await app.call(undo ? "assemblyUndo" : "assemblyRedo", ["map": .string(target)]) {
                 app.message(tr(undo ? "tray-undone" : "tray-redone", ["what": r.text(undo ? "undone" : "redone")]))
             }
             read()

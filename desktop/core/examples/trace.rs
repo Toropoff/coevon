@@ -167,35 +167,73 @@ fn draw(name: &str, g: &mut Graph) {
     out(name, n(g.legend_height));
 }
 
+// A Fluent message can span several lines. Adjacent messages need not
+// have a blank line between them. Never include a neighbour's arguments.
+fn message_variables(text: &str) -> Vec<(&str, BTreeSet<&str>)> {
+    let variable = regex_lite::Regex::new(r"\$([\w-]+)").unwrap();
+    let mut messages = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((id, _)) = line.split_once(" =") else {
+            continue;
+        };
+        if id.starts_with([' ', '\t', '#', '}']) {
+            continue;
+        }
+        let continuation = std::iter::from_fn(|| {
+            lines.next_if(|l| l.is_empty() || l.starts_with([' ', '\t', '}']))
+        });
+        let names = std::iter::once(line)
+            .chain(continuation)
+            .flat_map(|l| variable.captures_iter(l))
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        messages.push((id, names));
+    }
+    messages
+}
+
+#[test]
+fn trace_arguments_stop_at_the_next_message_for_both_line_endings() {
+    for eol in ["\n", "\r\n"] {
+        let text = [
+            "# $comment = ignored",
+            "plain = No count",
+            "second = { $count ->",
+            "    [one] { $item-name }",
+            "   *[other] { $count } items",
+            "}",
+            "third = { $project }",
+        ]
+        .join(eol);
+        assert_eq!(
+            message_variables(&text),
+            [
+                ("plain", BTreeSet::new()),
+                ("second", BTreeSet::from(["count", "item-name"])),
+                ("third", BTreeSet::from(["project"])),
+            ]
+        );
+    }
+}
+
 fn sentences() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/i18n");
     for (code, _) in tr::LANGUAGES {
         tr::set(code);
         let text = std::fs::read_to_string(root.join(format!("{code}.ftl"))).unwrap();
-        for id in text
-            .lines()
-            .filter_map(|l| l.split_once(" ="))
-            .map(|l| l.0)
-            .filter(|k| !k.starts_with([' ', '#']))
-        {
+        for (id, names) in message_variables(&text) {
             // Said for the system the program runs on.
             if ["menu-reveal", "tasks-open-in-file-explorer"].contains(&id) {
                 continue;
             }
-            let at = text.find(&format!("\n{id} =")).map_or(0, |i| i + 1);
-            let body = &text[at..text[at..].find("\n\n").map_or(text.len(), |e| at + e)];
-            let names: BTreeSet<&str> = regex_lite::Regex::new(r"\$([\w-]+)")
-                .unwrap()
-                .captures_iter(body)
-                .map(|c| c.get(1).unwrap().as_str())
-                .collect();
             for k in if names.is_empty() {
                 &[0][..]
             } else {
                 &[0i64, 1, 2, 3, 11, 21, 100, 1_000_000]
             } {
                 let mut args = coevon_view::fluent_bundle::FluentArgs::new();
-                names.iter().for_each(|name| args.set(name.to_string(), *k));
+                names.iter().for_each(|name| args.set(*name, *k));
                 out(&format!("say {code} {id} {k}"), tr::say(id, Some(&args)));
             }
         }

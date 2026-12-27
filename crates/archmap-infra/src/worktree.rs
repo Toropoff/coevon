@@ -11,29 +11,10 @@ use std::{
 };
 
 pub fn clean(repo: &Path) -> Result<(), String> {
-    if !git::run(
-        repo,
-        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
-    )?
-    .is_empty()
-    {
+    if !git::is_clean(repo)? {
         return Err(say("worktree-dispatch-needs-clean-git", &[]));
     }
-    for state in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-apply",
-        "rebase-merge",
-    ] {
-        if repo
-            .join(git::text(repo, &["rev-parse", "--git-path", state])?)
-            .exists()
-        {
-            return Err(say("worktree-git-merge-or-rebase", &[]));
-        }
-    }
-    Ok(())
+    git::ensure_idle(repo)
 }
 /// A disposable checkout starting at an exact host-selected commit.
 pub fn detached(repo: &Path, directory: &Path, start: &str) -> Result<(), String> {
@@ -199,28 +180,68 @@ impl Worktree {
     }
     /// Returns both ends of renames, staged and unstaged files, and untracked paths.
     pub fn changed_files(&self) -> Result<BTreeSet<String>, String> {
-        let changed = git::run(
-            &self.repo,
-            &[
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &self.base,
-                "--",
-            ],
-        )?;
+        self.changed_since(Some(&self.base))
+    }
+    // With no tree, compare the working files to the index.
+    fn changed_since(&self, tree: Option<&str>) -> Result<BTreeSet<String>, String> {
+        let mut args = vec![
+            "--no-optional-locks",
+            "diff",
+            "--ignore-submodules=none",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+        ];
+        args.extend(tree);
+        args.push("--");
+        let changed = git::run(&self.repo, &args)?;
         let added = git::run(
             &self.repo,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
-        changed
+        let files = changed
             .split(|b| *b == 0)
             .chain(added.split(|b| *b == 0))
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8(s.to_vec()).map_err(|e| e.to_string()))
-            .collect()
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        // EXTERNAL_MAP can authorize only the separate map copy. Never pass
+        // a colliding Git path to a review, or to git add as a reviewed file.
+        if !self.map.starts_with(&self.repo)
+            && (files.contains(EXTERNAL_MAP) || self.staged_external_name()?)
+        {
+            return Err(say("worktree-external-name-collision", &[]));
+        }
+        Ok(files)
     }
+    // A staged change can be invisible to either diff above. In particular,
+    // restoring the working bytes cancels a staged edit in the net diff.
+    fn staged_external_name(&self) -> Result<bool, String> {
+        let paths = git::run(
+            &self.repo,
+            &[
+                "--no-optional-locks",
+                "diff",
+                "--ignore-submodules=none",
+                "--cached",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                &self.base,
+                "--",
+                EXTERNAL_MAP,
+            ],
+        )?;
+        // A pathspec also matches children of a directory with this name.
+        Ok(paths
+            .split(|b| *b == 0)
+            .any(|p| p == EXTERNAL_MAP.as_bytes()))
+    }
+
     pub fn snapshot(&self) -> Result<String, String> {
         use sha2::{Digest, Sha256};
         let id = Identity::capture(&self.repo)?;
@@ -230,31 +251,78 @@ impl Worktree {
             Sha256::digest(format!("{}\0{}\0{}", id.head, id.fingerprint, map))
         ))
     }
-    /// Materialize Git objects with a disposable index in the task directory.
-    /// The original and worktree indexes, commits, branches and refs remain untouched.
-    pub fn tree_object(&self) -> Result<String, String> {
-        let changed = self.changed_files()?;
-        if changed.is_empty() {
-            return git::text(&self.repo, &["rev-parse", "HEAD^{tree}"]);
-        }
-        let private = tempfile::tempdir_in(
+    fn scratch(&self) -> Result<tempfile::TempDir, String> {
+        tempfile::tempdir_in(
             self.repo
                 .parent()
                 .ok_or(say("integration-task-folder-missing", &[]))?,
         )
-        .map_err(|e| e.to_string())?;
-        let pathspec = private.path().join("paths");
-        let paths = changed
+        .map_err(|e| e.to_string())
+    }
+
+    /// Stage only reviewed files which still differ from the index. A deletion
+    /// already staged by the author no longer matches any Git pathspec.
+    pub fn stage_reviewed(&self, reviewed: &BTreeSet<String>) -> Result<(), String> {
+        let pending = self.changed_since(None)?;
+        if !pending.is_subset(reviewed) {
+            return Err(say("integration-files-changed-after-staging", &[]));
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // A file-backed list handles literal path names and large deliveries on Windows.
+        let directory = self.scratch()?;
+        let pathspec = directory.path().join("paths");
+        let paths = pending
             .iter()
             .flat_map(|name| name.as_bytes().iter().copied().chain([0]))
             .collect::<Vec<u8>>();
         fs::write(&pathspec, paths).map_err(|e| e.to_string())?;
+        git::run(
+            &self.repo,
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--all",
+                "--pathspec-file-nul",
+                &format!(
+                    "--pathspec-from-file={}",
+                    pathspec
+                        .to_str()
+                        .ok_or(say("worktree-task-folder-path-isn", &[]))?
+                ),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Materialize Git objects with a disposable index in the task directory.
+    /// The original and worktree indexes, commits, branches and refs remain untouched.
+    pub fn tree_object(&self) -> Result<String, String> {
+        // Start from the worktree's index, including forced additions and mode
+        // changes that cannot be inferred from the files on disk. Git replaces
+        // the index atomically. Copy one open handle and preserve its timestamp
+        // so Git still rechecks files written in the same timestamp interval.
+        let private = self.scratch()?;
+        let index = private.path().join("index");
+        let source = git::text(
+            &self.repo,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?;
+        let copy = || -> std::io::Result<()> {
+            let mut input = fs::File::open(source)?;
+            let modified = input.metadata()?.modified()?;
+            let mut output = fs::File::create_new(&index)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.set_modified(modified)
+        };
+        copy().map_err(|e| e.to_string())?;
         let run = |args: &[&str]| -> Result<String, String> {
             let out = git::command()
                 .arg("-C")
                 .arg(&self.repo)
                 .args(args)
-                .env("GIT_INDEX_FILE", private.path().join("index"))
+                .env("GIT_INDEX_FILE", &index)
                 .stdin(std::process::Stdio::null())
                 .output()
                 .map_err(|e| e.to_string())?;
@@ -266,19 +334,9 @@ impl Worktree {
             }
             Ok(String::from_utf8_lossy(&out.stdout).trim().into())
         };
-        run(&["read-tree", "HEAD"])?;
-        run(&[
-            "--literal-pathspecs",
-            "add",
-            "--all",
-            "--pathspec-file-nul",
-            &format!(
-                "--pathspec-from-file={}",
-                pathspec
-                    .to_str()
-                    .ok_or(say("worktree-task-folder-path-isn", &[]))?
-            ),
-        ])?;
+        // The private index represents the entire visible checkout. Only
+        // stage_reviewed may update the real index and is restricted to its list.
+        run(&["add", "--all", "--"])?;
         run(&["write-tree"])
     }
     /// Always perform a bounded read and signal truncation. Never execute diff/textconv helpers.
@@ -308,6 +366,8 @@ impl Worktree {
             .args([
                 "--literal-pathspecs",
                 "diff",
+                "--ignore-submodules=none",
+                "--submodule=short",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--find-renames",
@@ -373,9 +433,7 @@ impl Worktree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn dirty_refused_then_worktree_keeps_source_isolated() {
-        let temp = tempfile::tempdir().unwrap();
+    fn fixture(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
         let repo = temp.path().join("repo");
         let store = temp.path().join("tasks");
         fs::create_dir(&store).unwrap();
@@ -397,6 +455,155 @@ mod tests {
             ],
         )
         .unwrap();
+        (repo, map, store)
+    }
+
+    #[test]
+    fn external_map_checks_also_see_staged_files_with_no_working_tree_delta() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let external = temp.path().join("external.json");
+        fs::copy(map, &external).unwrap();
+        let wt = Worktree::create(&repo, &external, &store).unwrap();
+        let path = wt.repo.join(EXTERNAL_MAP);
+        fs::write(&path, "index only").unwrap();
+        git::run(&wt.repo, &["add", "--", EXTERNAL_MAP]).unwrap();
+        let staged = git::text(&wt.repo, &["write-tree"]).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(wt.changed_files().is_err());
+        assert_eq!(git::text(&wt.repo, &["write-tree"]).unwrap(), staged);
+    }
+
+    #[test]
+    fn staging_an_external_map_rejects_the_staged_marker_but_allows_a_nested_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let external = temp.path().join("external.json");
+        fs::copy(map, &external).unwrap();
+        let wt = Worktree::create(&repo, &external, &store).unwrap();
+        let path = wt.repo.join(EXTERNAL_MAP);
+        let reviewed = BTreeSet::from([EXTERNAL_MAP.to_owned()]);
+        fs::write(&path, "staged").unwrap();
+        git::run(&wt.repo, &["add", "--", EXTERNAL_MAP]).unwrap();
+        let staged = git::text(&wt.repo, &["write-tree"]).unwrap();
+        assert!(wt.stage_reviewed(&reviewed).is_err());
+        assert_eq!(git::text(&wt.repo, &["write-tree"]).unwrap(), staged);
+        let wt = Worktree::create(&repo, &external, &store).unwrap();
+        let path = wt.repo.join(EXTERNAL_MAP);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("nested"), "separate path").unwrap();
+        let files = BTreeSet::from([format!("{EXTERNAL_MAP}/nested")]);
+        wt.stage_reviewed(&files).unwrap();
+        assert_eq!(wt.changed_files().unwrap(), files);
+        wt.stage_reviewed(&files).unwrap();
+    }
+
+    #[test]
+    fn a_real_file_cannot_be_staged_as_the_external_map() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let external = temp.path().join("external.json");
+        fs::copy(&map, &external).unwrap();
+        let wt = Worktree::create(&repo, &external, &store).unwrap();
+        let marker = BTreeSet::from([EXTERNAL_MAP.to_owned()]);
+        fs::write(wt.repo.join(EXTERNAL_MAP), "regular file").unwrap();
+        assert!(wt.stage_reviewed(&marker).is_err());
+        assert!(git::run(&wt.repo, &["diff", "--cached", "--name-only"])
+            .unwrap()
+            .is_empty());
+        assert!(wt.changed_files().is_err());
+        git::run(&wt.repo, &["add", "--", EXTERNAL_MAP]).unwrap();
+        assert!(wt.changed_files().is_err());
+
+        let internal = Worktree::create(&repo, &map, &store).unwrap();
+        fs::write(internal.repo.join(EXTERNAL_MAP), "regular file").unwrap();
+        assert_eq!(internal.changed_files().unwrap(), marker);
+        internal.stage_reviewed(&marker).unwrap();
+    }
+
+    #[test]
+    fn a_restored_file_never_reappears_in_the_review_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let wt = Worktree::create(&repo, &map, &store).unwrap();
+        fs::write(&wt.map, r#"{"intermediate":true}"#).unwrap();
+        git::run(
+            &wt.repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qam",
+                "intermediate",
+            ],
+        )
+        .unwrap();
+        fs::write(&wt.map, "{}").unwrap();
+        let index = || git::run(&wt.repo, &["ls-files", "--stage", "-z"]).unwrap();
+        let before = index();
+        assert!(wt.changed_files().unwrap().is_empty());
+        assert_eq!(
+            wt.tree_object().unwrap(),
+            git::text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap()
+        );
+        fs::write(wt.repo.join("keep.txt"), "reviewed").unwrap();
+        let diff = String::from_utf8(wt.diff(4096).unwrap().0).unwrap();
+        assert!(
+            diff.contains("keep.txt") && !diff.contains("map.json"),
+            "{diff}"
+        );
+        assert_eq!(index(), before);
+    }
+
+    #[test]
+    fn review_tree_keeps_staged_mode_and_forced_adds_without_changing_the_real_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let wt = Worktree::create(&repo, &map, &store).unwrap();
+        let git = |args: &[&str]| git::text(&wt.repo, args).unwrap();
+        git(&["config", "core.filemode", "false"]);
+        git(&["update-index", "--chmod=+x", "map.json"]);
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        let verify = || {
+            let before = fs::read(&index).unwrap();
+            let tree = wt.tree_object().unwrap();
+            assert_eq!(fs::read(&index).unwrap(), before);
+            assert!(git(&["ls-tree", &tree, "map.json"]).starts_with("100755 "));
+            tree
+        };
+        verify();
+        fs::write(wt.repo.join(".gitignore"), "kept.log\n").unwrap();
+        fs::write(wt.repo.join("kept.log"), "first").unwrap();
+        git(&["add", "-f", "kept.log"]);
+        fs::write(wt.repo.join("kept.log"), "last").unwrap();
+        let tree = verify();
+        assert_eq!(git(&["show", &format!("{tree}:kept.log")]), "last");
+        assert_eq!(git(&["show", ":kept.log"]), "first");
+        wt.stage_reviewed(&wt.changed_files().unwrap()).unwrap();
+        assert_eq!(git(&["write-tree"]), tree);
+    }
+
+    #[test]
+    fn staging_refuses_unreviewed_paths_before_touching_the_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let wt = Worktree::create(&repo, &map, &store).unwrap();
+        fs::write(wt.repo.join("allowed"), "yes").unwrap();
+        fs::write(wt.repo.join("extra"), "no").unwrap();
+        assert!(wt
+            .stage_reviewed(&BTreeSet::from(["allowed".into()]))
+            .is_err());
+        assert!(git::run(&wt.repo, &["diff", "--cached", "--name-only"])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn dirty_refused_then_worktree_keeps_source_isolated() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
         fs::write(repo.join("dirty"), "draft").unwrap();
         assert!(Worktree::create(&repo, &map, &store).is_err());
         assert!(store.read_dir().unwrap().next().is_none());

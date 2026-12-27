@@ -135,10 +135,7 @@ fn body(d: &MapData, n: &Step, sub: Option<&str>, seen: Seen) -> gtk::Widget {
     let words = col![4;
         kit::strong(&n.title).one_line(),
         some(&n.what).map(|w| two(kit::hint(&w))),
-        some(&links(d, &n.id)).map(|w| {
-            let l = kit::tone("accent", &w).one_line();
-            l
-        }),
+        some(&links(d, &n.id)).map(|w| kit::tone("accent", &w).one_line()),
         some(&claim(&run)).map(|w| two(kit::hint(&w)))];
     words.set_hexpand(true);
     let marks = crate::wrap![];

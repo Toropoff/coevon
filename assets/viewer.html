@@ -608,28 +608,43 @@ const titleOf = id => byId[id] ? byId[id].title : modById[id] ? modById[id].name
 const stageFor = id => stageById[id] || (byId[id] && byId[id].stage);
 
 // adjacency for tracing (loops do not propagate; a 'via' is crossed both ways, never twice in a row)
-const FWD = {}, BWD = {};
+const FWD = Object.create(null), BWD = Object.create(null);
 for (const e of EDGES) {
   if (e.kind === 'loop') continue;
-  (FWD[e.source] = FWD[e.source] || []).push([e.target, e.kind]);
-  (BWD[e.target] = BWD[e.target] || []).push([e.source, e.kind]);
+  const kind = e.trace_only ? 'call_back' : e.kind;
+  (FWD[e.source] = FWD[e.source] || []).push([e.target, kind]);
+  (BWD[e.target] = BWD[e.target] || []).push([e.source, kind]);
 }
-function trace(start, dir) {
-  const seen = new Map([[start, 0]]);
-  const q = [[start, null, 0]];
-  while (q.length) {
-    const [id, came, d] = q.shift();
-    let next = [];
-    if (dir !== 'up') next = next.concat(FWD[id] || []);
-    if (dir !== 'down') next = next.concat(BWD[id] || []);
-    for (const [t, k] of (FWD[id] || []).concat(BWD[id] || [])) if (k === 'via') next.push([t, 'via']);
-    for (const [t, k] of next) {
-      if (k === 'via' && came === 'via') continue;
-      if (!seen.has(t)) { seen.set(t, d + 1); q.push([t, k, d + 1]); }
+// One breadth-first walk for the whole selection. Each node can be reached
+// directly or through a via, with different legal next edges in each case.
+function trace(starts, dir) {
+  const direct = 1, via = 2;
+  const visited = new Map(), distance = new Map(), queue = [];
+  for (const id of new Set(Array.isArray(starts) ? starts : [starts])) {
+    visited.set(id, direct | via);
+    queue.push([id, false, 0]);
+  }
+  const first = dir === 'up' ? BWD : FWD, reverse = dir === 'up' ? FWD : BWD;
+  const both = dir !== 'up' && dir !== 'down';
+  for (let head = 0; head < queue.length; head++) {
+    const [id, crossed, d] = queue[head];
+    for (let side = 0; side < 2; side++) {
+      const edges = (side ? reverse : first)[id];
+      if (!edges || (side && !both && crossed)) continue;
+      for (const [t, kind] of edges) {
+        const bridge = kind === 'via';
+        if (side && !both && !bridge) continue;
+        if (bridge && crossed) continue;
+        if (kind === 'call_back' && d && !crossed) continue;
+        const state = bridge ? via : direct, old = visited.get(t) || 0;
+        if (old & state) continue;
+        if (!old) distance.set(t, d + 1);
+        visited.set(t, old | state);
+        queue.push([t, bridge, d + 1]);
+      }
     }
   }
-  seen.delete(start);
-  return seen;
+  return distance;
 }
 
 // ------------------------------------------------------------------ persistence (per viewer, best effort)
@@ -1160,6 +1175,7 @@ function layoutGraph() {
   const vis = id => boxes[id] ? id : (state.collapsed && byId[id] ? byId[id].stage.id : null);
   const seen = new Set(), edges = [];
   for (const e of EDGES) {
+    if (e.trace_only) continue;
     const s = vis(e.source), t = vis(e.target);
     if (!s || !t || s === t) continue;
     if (!state.showModules && (isMod(e.source) || isMod(e.target))) continue;
@@ -1534,9 +1550,7 @@ function setTrace(dir) {
   applyHighlights(); renderCommands(); renderDetails(); renderStatus();
 }
 function recomputeTrace() {
-  state.traced = new Map();
-  if (!state.traceDir) return;
-  for (const id of state.sel) for (const [t, d] of trace(id, state.traceDir)) if (!state.sel.includes(t) && (!state.traced.has(t) || state.traced.get(t) > d)) state.traced.set(t, d);
+  state.traced = state.traceDir ? trace(state.sel, state.traceDir) : new Map();
 }
 function clearAll() {
   hideMenu();
@@ -1694,8 +1708,7 @@ function renderDetails() {
     body.append(nav2);
   }
   // reach
-  const down = new Map(), up = new Map();
-  for (const id of state.sel) { for (const [t, d] of trace(id, 'down')) if (!state.sel.includes(t)) down.set(t, d); for (const [t, d] of trace(id, 'up')) if (!state.sel.includes(t)) up.set(t, d); }
+  const down = trace(state.sel, 'down'), up = trace(state.sel, 'up');
   const reach = el('div', { class: 'card', style: 'padding:12px 16px;display:grid;gap:8px' },
     el('div', { style: 'display:flex;align-items:center;gap:8px' }, el('b', { text: '影响范围' }), el('span', { class: 'summary-sub', text: '沿数据和控制流追踪' })),
     el('div', { class: 'actions-row' },
@@ -1771,7 +1784,7 @@ function brief(entry) {
   if (states.length) lines.push(`【状态】${states.join('；')}`);
   if (timing.length) lines.push(`【时序】${timing.join('；')}`);
   if (settings.length) lines.push(`【相关设置】${settings.join('、')}`);
-  const down = new Set(); for (const id of e.ids) for (const [t] of trace(id, 'down')) if (!e.ids.includes(t)) down.add(t);
+  const down = new Set(trace(e.ids, 'down').keys());
   if (down.size) lines.push(`【会波及】${[...down].sort((x, y) => order.indexOf(x) - order.indexOf(y)).slice(0, 24).join('、')}${down.size > 24 ? ` 等 ${down.size} 处` : ''}`);
   if (!entry) lines.push(howTo(e.ids));
   return lines.join('\n');

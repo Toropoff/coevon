@@ -12,14 +12,14 @@ use adw::prelude::*;
 use std::rc::Rc;
 
 records! {
-    Blocked { count: usize, connected: Vec<BlockedFile>, other: Vec<BlockedFile> }
+    Blocked { count: usize, connected_count: Option<usize>, connected: Vec<BlockedFile>, other: Vec<BlockedFile> }
     BlockedFile { file: String, count: usize, ops: Vec<String>, via: Option<String>, can_allow: bool }
     Answer { blocked: Option<Blocked> }
 }
 
 /// Asks the engine, which leaves out what has been allowed since.
 pub async fn read(d: &MapData, more: &[&str]) -> Result<Option<Blocked>, String> {
-    let mut args = args!["--repo", d.repo(), "blocked"];
+    let mut args = Vec::from(args!["--repo", d.repo(), "blocked"]);
     args.extend(more.iter().map(|a| (*a).to_owned()));
     Ok(Answer::take(engine::query(&d.path, &args).await?).blocked)
 }
@@ -29,7 +29,7 @@ pub fn card(d: &Rc<MapData>, b: &Blocked) -> gtk::Widget {
     let count = tr!(
         "blocked-files",
         count = b.count,
-        connected = b.connected.len()
+        connected = b.connected_count.unwrap_or(b.connected.len())
     );
     let at = d.clone();
     let clear = kit::ghost_slow("edit-clear-symbolic", &tr!("blocked-clear"), move || {

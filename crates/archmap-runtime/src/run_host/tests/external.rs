@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn an_external_map_cannot_mask_a_real_repository_file() {
+    use archmap_infra::worktree::EXTERNAL_MAP;
+    let (tmp, initial) = fixture();
+    let original = tmp.path().join("map.json");
+    fs::copy(&initial.work.map, &original).unwrap();
+    let work = Worktree::create(&initial.work.main, &original, &tmp.path().join("runs")).unwrap();
+    let path = work.repo.join(EXTERNAL_MAP);
+    let before = tree::files(&work).unwrap();
+    fs::write(&path, "real file").unwrap();
+    let added = tree::files(&work).unwrap();
+    assert_ne!(added, before);
+    git_cmd(&work.repo, &["add", "--", EXTERNAL_MAP]);
+    let staged = tree::files(&work).unwrap();
+    assert_ne!(staged, added);
+    fs::write(&work.map, "map edit").unwrap();
+    assert_ne!(tree::files(&work).unwrap(), staged);
+}
+
+#[test]
 fn external_map_is_confirmed_separately_and_preserves_the_original_backup() {
     exercise(false);
 }

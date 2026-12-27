@@ -1116,8 +1116,9 @@ pub fn notes(view: &str, below: bool) -> Vec<Item> {
     };
     let v = version!(u, on);
     if let Some(problem) = u.problem.as_ref().filter(|p| !p.is_empty()) {
-        let drop = kit::ghost("window-close-symbolic", &tr!("mapupdate-drop"), || {
-            app().send("leaveUpdate", json!({ "keys": [] }))
+        let revision = u.revision.clone();
+        let drop = kit::ghost("window-close-symbolic", &tr!("mapupdate-drop"), move || {
+            app().send("leaveUpdate", json!({ "keys": [], "revision":revision }))
         });
         kit::tip(&drop, &tr!("mapupdate-delete-map-update-map"));
         drop.set_sensitive(on);
@@ -1138,15 +1139,18 @@ pub fn notes(view: &str, below: bool) -> Vec<Item> {
         .collect();
     let words = col![2; kit::strong(&tr!("mapupdate-agent-handed-in-map", count = u.items.len())), kit::hint(&tr!("mapupdate-look-before-deciding-which")),
         refused.first().map(|r| kit::tone("warn", &tr!("mapupdate-be-accepted", count = refused.len(), refused = r.as_str())))];
+    let (take_revision, leave_revision) = (u.revision.clone(), u.revision.clone());
     let take = kit::secondary_slow(
         "object-select-symbolic",
         &tr!("mapupdate-accept-all"),
-        || decide("takeUpdate", Vec::new()),
+        move || decide("takeUpdate", Vec::new(), take_revision.clone()),
     );
     kit::tip(&take, &tr!("mapupdate-accept-every-change"));
-    let leave = kit::ghost_slow("window-close-symbolic", &tr!("mapupdate-drop-all"), || {
-        decide("leaveUpdate", Vec::new())
-    });
+    let leave = kit::ghost_slow(
+        "window-close-symbolic",
+        &tr!("mapupdate-drop-all"),
+        move || decide("leaveUpdate", Vec::new(), leave_revision.clone()),
+    );
     kit::tip(&leave, &tr!("mapupdate-keep-none-them-map"));
     take.set_sensitive(on);
     leave.set_sensitive(on);
@@ -1350,11 +1354,15 @@ struct Updates {
     error: gtk::Label,
     all: gtk::Button,
     acted: Cell<bool>,
+    revision: Rc<RefCell<Option<String>>>,
 }
 
-async fn decide(method: &'static str, keys: Vec<String>) -> bool {
+async fn decide(method: &'static str, keys: Vec<String>, revision: Option<String>) -> bool {
     let a = app();
-    let done = a.host.call(method, json!({ "keys": keys })).await;
+    let done = a
+        .host
+        .call(method, json!({ "keys": keys, "revision": revision }))
+        .await;
     let open = a.entry.updates.borrow();
     match (&done, open.as_ref()) {
         (Ok(_), Some(u)) => {
@@ -1379,10 +1387,12 @@ impl Entry {
         let list = keyed::Keyed::new(12);
         panel.body.append(&error);
         panel.body.append(&list.root);
+        let revision = Rc::new(RefCell::new(None::<String>));
+        let shown = revision.clone();
         let all = kit::primary_slow(
             "object-select-symbolic",
             &tr!("mapupdate-accept-all"),
-            || decide("takeUpdate", Vec::new()),
+            move || decide("takeUpdate", Vec::new(), shown.borrow().clone()),
         );
         panel.button(&all);
         adw::prelude::AdwDialogExt::connect_closed(&panel.dialog, |_| {
@@ -1397,6 +1407,7 @@ impl Entry {
             error,
             all,
             acted: Cell::new(false),
+            revision,
         });
         app().refresh();
     }
@@ -1427,16 +1438,23 @@ impl Entry {
             }
             return;
         }
+        let revision = update.and_then(|u| u.revision.clone());
+        u.revision.replace(revision.clone());
         u.all.set_sensitive(on);
         u.list.show(
             items
                 .into_iter()
-                .map(|i| keyed::item(i.key.clone(), version!(i, on), move || update_card(&i, on)))
+                .map(|i| {
+                    let revision = revision.clone();
+                    keyed::item(i.key.clone(), version!(i, on, revision), move || {
+                        update_card(&i, on, revision)
+                    })
+                })
                 .collect(),
         );
     }
 }
-fn update_card(i: &MapUpdateItem, on: bool) -> gtk::Widget {
+fn update_card(i: &MapUpdateItem, on: bool, revision: Option<String>) -> gtk::Widget {
     let side = |label: &str, lines: &[String]| {
         let b = col![2; kit::hint(&tr!(label))];
         if lines.is_empty() {
@@ -1451,15 +1469,16 @@ fn update_card(i: &MapUpdateItem, on: bool) -> gtk::Widget {
     let sides = row![16; side("mapupdate-before", &i.before), side("mapupdate-after", &i.after)];
     sides.set_homogeneous(true);
     let (k1, k2) = (i.key.clone(), i.key.clone());
+    let take_revision = revision.clone();
     let take = kit::secondary_slow(
         "object-select-symbolic",
         &tr!("mapupdate-accept"),
-        move || decide("takeUpdate", vec![k1.clone()]),
+        move || decide("takeUpdate", vec![k1.clone()], take_revision.clone()),
     );
     let leave = kit::ghost_slow(
         "window-close-symbolic",
         &tr!("mapupdate-drop-2"),
-        move || decide("leaveUpdate", vec![k2.clone()]),
+        move || decide("leaveUpdate", vec![k2.clone()], revision.clone()),
     );
     kit::tip(&take, &tr!("mapupdate-accept-2", title = i.title.as_str()));
     kit::tip(&leave, &tr!("mapupdate-drop-3", title = i.title.as_str()));

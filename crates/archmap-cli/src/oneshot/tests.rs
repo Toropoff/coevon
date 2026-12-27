@@ -110,20 +110,135 @@ fn place(root: &Path) -> Place {
     }
 }
 
+fn mark_drawn(map: &Path, bytes: &[u8], repo: &Path, activity: Option<&Path>) {
+    let mark = drawing_mark(map, bytes, repo, activity);
+    write_atomically(&mark_path(map), mark.to_string().as_bytes()).unwrap();
+}
+
+fn expected_draw(place: &Place, backup: bool) -> Result<Plan, String> {
+    let expected = fs::read(&place.map)
+        .ok()
+        .map(|bytes| archmap_infra::map_edit::revision(&place.map, &bytes).unwrap());
+    Ok(Plan::Draw(Drawing { expected, backup }))
+}
+
+#[test]
+fn publishing_a_draft_rechecks_new_maps_edits_proposals_and_manual_refreshes() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let place = place(&root);
+    let start = |refresh| match plan(&ws, &place, refresh).unwrap() {
+        Plan::Draw(d) => d,
+        other => panic!("{other:?}"),
+    };
+    let earlier = start(false);
+    write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
+    assert!(earlier.publish(&ws, &place, b"other").is_err());
+    assert_eq!(fs::read_to_string(&place.map).unwrap(), DRAFT);
+    let manual = start(true);
+    let changed = DRAFT.replace("run", "log");
+    fs::write(&place.map, &changed).unwrap();
+    assert!(manual.publish(&ws, &place, b"other").is_err());
+    assert_eq!(fs::read_to_string(&place.map).unwrap(), changed);
+    mark_drawn(
+        &place.map,
+        changed.as_bytes(),
+        &ws.repo,
+        place.activity.as_deref(),
+    );
+    let automatic = start(false);
+    let prop = map_update::proposal_path(&place.map);
+    fs::write(&prop, DRAFT).unwrap();
+    assert!(automatic.publish(&ws, &place, b"other").is_err());
+    fs::remove_file(&prop).unwrap();
+    let own = ws.source.join("docs/arch-map.json");
+    write_atomically(&own, DRAFT.as_bytes()).unwrap();
+    assert!(automatic.publish(&ws, &place, b"other").is_err());
+    assert_eq!(fs::read_to_string(&place.map).unwrap(), changed);
+    assert_eq!(fs::read_to_string(&own).unwrap(), DRAFT);
+}
+
+#[test]
+fn maps_without_steps_can_still_contain_user_work() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let place = place(&root);
+    for entry in [
+        json!({"stages":[],"summary":"handwritten"}),
+        json!({"stages":[],"modules":[{"id":"db","name":"db","config":{"path":"dev"}}]}),
+        json!({"stages":[],"history":[{"note":"keep"}]}),
+        json!({"stages":[{"id":"A","nodes":[],"name":"ready"}]}),
+        json!({"stages":[],"team":{"build":"helper"}}),
+    ] {
+        write_atomically(&place.map, entry.to_string().as_bytes()).unwrap();
+        assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept), "{entry}");
+    }
+}
+
+#[test]
+fn an_empty_map_with_pending_work_is_not_automatically_overwritten() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let place = place(&root);
+    write_atomically(&place.map, br#"{"stages":[]}"#).unwrap();
+    fs::write(map_update::proposal_path(&place.map), DRAFT).unwrap();
+    assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
+}
+
+#[test]
+fn a_json_document_that_is_not_a_map_is_never_an_untouched_draft() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let place = place(&root);
+    for wrong in [
+        json!({}),
+        json!(null),
+        json!({"stages":"other"}),
+        json!({"stages":[{}]}),
+    ] {
+        write_atomically(&place.map, wrong.to_string().as_bytes()).unwrap();
+        assert!(plan(&ws, &place, false).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn a_broken_activity_location_is_not_evidence_that_a_draft_is_untouched() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let mut place = place(&root);
+    write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
+    mark_drawn(
+        &place.map,
+        DRAFT.as_bytes(),
+        &ws.repo,
+        place.activity.as_deref(),
+    );
+    place.activity = Some(ws.repo.join("activity"));
+    assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
+}
+
 #[test]
 fn a_first_map_nobody_touched_is_drawn_again_and_anything_else_is_kept() {
     let (_tmp, root) = folder();
     let ws = workspace(&root);
     let place = place(&root);
     let activity = place.activity.as_deref();
-    let draw = Ok(Plan::Draw { backup: false });
-    assert_eq!(plan(&ws, &place, false), draw, "nothing kept yet");
+    let draw = || expected_draw(&place, false);
+    assert_eq!(plan(&ws, &place, false), draw(), "nothing kept yet");
 
     // Drawn here: marked, and drawn again while nobody changes it.
     write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
     mark_drawn(&place.map, DRAFT.as_bytes(), &ws.repo, activity);
-    assert_eq!(kept_state(&place.map, &ws.repo, activity), Kept::Untouched);
-    assert_eq!(plan(&ws, &place, false), draw);
+    assert_eq!(
+        kept_state(
+            &place.map,
+            &ws.repo,
+            activity,
+            &fs::read(&place.map).unwrap()
+        ),
+        Kept::Untouched
+    );
+    assert_eq!(plan(&ws, &place, false), draw());
     assert_eq!(
         names(place.map.parent().unwrap()),
         [".arch-map.drawn", "arch-map.json"]
@@ -133,7 +248,7 @@ fn a_first_map_nobody_touched_is_drawn_again_and_anything_else_is_kept() {
     let update = map_update::proposal_path(&place.map);
     fs::write(&update, DRAFT).unwrap();
     assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
-    assert_eq!(plan(&ws, &place, true), Ok(Plan::Draw { backup: true }));
+    assert_eq!(plan(&ws, &place, true), expected_draw(&place, true));
     fs::remove_file(&update).unwrap();
 
     // Changed since it was drawn (a record, a review, words taken from an agent): kept.
@@ -142,14 +257,30 @@ fn a_first_map_nobody_touched_is_drawn_again_and_anything_else_is_kept() {
         r#""history": [{"at": "now", "ids": ["A1"]}]"#,
     );
     fs::write(&place.map, &recorded).unwrap();
-    assert_eq!(kept_state(&place.map, &ws.repo, activity), Kept::Worked);
+    assert_eq!(
+        kept_state(
+            &place.map,
+            &ws.repo,
+            activity,
+            &fs::read(&place.map).unwrap()
+        ),
+        Kept::Worked
+    );
     assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
-    assert_eq!(plan(&ws, &place, true), Ok(Plan::Draw { backup: true }));
+    assert_eq!(plan(&ws, &place, true), expected_draw(&place, true));
 
     // Kept by someone else (the window, an agent): no mark, so it may hold someone's work.
     fs::remove_file(mark_path(&place.map)).unwrap();
     fs::write(&place.map, DRAFT).unwrap();
-    assert_eq!(kept_state(&place.map, &ws.repo, activity), Kept::Worked);
+    assert_eq!(
+        kept_state(
+            &place.map,
+            &ws.repo,
+            activity,
+            &fs::read(&place.map).unwrap()
+        ),
+        Kept::Worked
+    );
 
     // A map with no steps is drawn over, as the window does.
     fs::write(
@@ -157,10 +288,18 @@ fn a_first_map_nobody_touched_is_drawn_again_and_anything_else_is_kept() {
         r#"{"schema": 2, "project": "shop", "stages": []}"#,
     )
     .unwrap();
-    assert_eq!(plan(&ws, &place, false), draw);
+    assert_eq!(plan(&ws, &place, false), draw());
 
     fs::write(&place.map, "{not json").unwrap();
-    assert_eq!(kept_state(&place.map, &ws.repo, activity), Kept::Unreadable);
+    assert_eq!(
+        kept_state(
+            &place.map,
+            &ws.repo,
+            activity,
+            &fs::read(&place.map).unwrap()
+        ),
+        Kept::Unreadable
+    );
     assert_eq!(
         plan(&ws, &place, false),
         Err(say(
@@ -168,7 +307,7 @@ fn a_first_map_nobody_touched_is_drawn_again_and_anything_else_is_kept() {
             &[("path", &place.map.display())]
         ))
     );
-    assert_eq!(plan(&ws, &place, true), Ok(Plan::Draw { backup: true }));
+    assert_eq!(plan(&ws, &place, true), expected_draw(&place, true));
 
     // The repository's own map comes first, and is never drawn over.
     fs::create_dir_all(ws.source.join("docs")).unwrap();
@@ -179,13 +318,80 @@ fn a_first_map_nobody_touched_is_drawn_again_and_anything_else_is_kept() {
     );
 }
 
+fn claim(place: &Place, repo: &Path, actor: &str) {
+    Journal::open(&place.map, repo, place.activity.as_deref())
+        .unwrap()
+        .tool(
+            &Assignment::external(actor),
+            "claim",
+            &json!({"steps":["A1"]}),
+            false,
+        )
+        .unwrap();
+}
+
+#[test]
+fn restarting_journal_numbers_cannot_hide_another_agents_claim() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let place = place(&root);
+    write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
+    claim(&place, &ws.repo, "first");
+    mark_drawn(
+        &place.map,
+        DRAFT.as_bytes(),
+        &ws.repo,
+        place.activity.as_deref(),
+    );
+    assert_eq!(plan(&ws, &place, false), expected_draw(&place, false));
+    fs::rename(
+        place.activity.as_ref().unwrap(),
+        root.join("archived-activity"),
+    )
+    .unwrap();
+    claim(&place, &ws.repo, "second");
+    assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
+}
+
+#[test]
+fn a_non_file_at_the_journal_path_prevents_automatic_replacement() {
+    let (_tmp, root) = folder();
+    let ws = workspace(&root);
+    let place = place(&root);
+    write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
+    mark_drawn(
+        &place.map,
+        DRAFT.as_bytes(),
+        &ws.repo,
+        place.activity.as_deref(),
+    );
+    claim(&place, &ws.repo, "first");
+    let dir = fs::read_dir(place.activity.as_ref().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let database = dir.join("events.sqlite");
+    fs::rename(&database, dir.join("original.sqlite")).unwrap();
+    fs::create_dir(&database).unwrap();
+    assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
+}
+
 #[test]
 fn what_agents_reported_before_a_map_was_drawn_is_about_the_map_before_it() {
     let (_tmp, root) = folder();
     let ws = workspace(&root);
     let place = place(&root);
     let activity = place.activity.as_deref();
-    let state = || kept_state(&place.map, &ws.repo, activity);
+    let state = || {
+        kept_state(
+            &place.map,
+            &ws.repo,
+            activity,
+            &fs::read(&place.map).unwrap(),
+        )
+    };
     write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
     mark_drawn(&place.map, DRAFT.as_bytes(), &ws.repo, activity);
     assert_eq!(state(), Kept::Untouched);
@@ -205,13 +411,13 @@ fn what_agents_reported_before_a_map_was_drawn_is_about_the_map_before_it() {
     report();
     assert_eq!(state(), Kept::Worked);
     assert_eq!(plan(&ws, &place, false), Ok(Plan::Kept));
-    assert_eq!(plan(&ws, &place, true), Ok(Plan::Draw { backup: true }));
+    assert_eq!(plan(&ws, &place, true), expected_draw(&place, true));
 
     // Drawn again (--refresh): the report was about the map before, so the new draft is untouched until reported on.
     write_atomically(&place.map, DRAFT.as_bytes()).unwrap();
     mark_drawn(&place.map, DRAFT.as_bytes(), &ws.repo, activity);
     assert_eq!(state(), Kept::Untouched);
-    assert_eq!(plan(&ws, &place, false), Ok(Plan::Draw { backup: false }));
+    assert_eq!(plan(&ws, &place, false), expected_draw(&place, false));
     report();
     assert_eq!(state(), Kept::Worked);
 
@@ -253,10 +459,9 @@ fn a_reason_in_the_code_readers_words_is_said_plainly() {
 fn a_refreshed_map_is_kept_beside_it_under_a_name_of_its_own() {
     let (_tmp, root) = folder();
     let map = root.join("arch-map.json");
-    assert_eq!(keep_before_refresh(&map).unwrap(), None, "nothing to keep");
     fs::write(&map, DRAFT).unwrap();
-    let first = keep_before_refresh(&map).unwrap().unwrap();
-    let second = keep_before_refresh(&map).unwrap().unwrap();
+    let first = keep_before_refresh(&map, DRAFT.as_bytes()).unwrap();
+    let second = keep_before_refresh(&map, DRAFT.as_bytes()).unwrap();
     let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
     assert!(name(&first).starts_with("arch-map.json.before-refresh-"));
     assert!(name(&first).ends_with('Z'), "{}", name(&first));

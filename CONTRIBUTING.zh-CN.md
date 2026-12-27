@@ -44,6 +44,21 @@ cargo test --locked --manifest-path desktop/core/Cargo.toml
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+### 可选的回归检查
+
+用未改动的 [Linux 7.3 源码包](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz) 和发布包里的 CBM 0.9.0 复查 IPv4 函数范围、调用和指纹。先缓存 Cargo 依赖。脚本校验两个输入，临时建立索引，全程离线，无需编译 Linux。
+
+```powershell
+python tests/ipv4_replay.py --archive ./linux-7.3.tar.xz --reader ./payload/tools/cbm-0.9.0/codebase-memory-mcp.exe
+```
+
+Windows 的状态和通信测试用 .NET 10 运行。真实窗口测试需要独立的 Windows 桌面、PowerShell 7.4 以上和完整的解压目录，使用临时项目和配置。
+
+```powershell
+dotnet run --project tests/window_state/WindowState.csproj -c Release
+./packaging/windows/window-state-smoke.ps1 -Desktop ./payload/coevon-desktop.exe
+```
+
 ---
 
 ## 最欢迎的贡献方向

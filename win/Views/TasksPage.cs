@@ -37,6 +37,8 @@ public sealed partial class TasksPage : UserControl
     string stageKey = "", logPageKey = "", subject = "";
     string? picked, diffAsked;
     bool narrow;
+    string? opening;
+    long selection;
 
     public TasksPage(IShell shell)
     {
@@ -93,11 +95,36 @@ public sealed partial class TasksPage : UserControl
     /// <summary>Reads the tasks again and, in a wide window, opens the most urgent one, so the page starts with an answer.</summary>
     public async Task OpenedAsync()
     {
-        if (!shell.Host.Connected || shell.Data is not { } map || shell.Host.Get<ProjectState>("project") is not { } project
+        var before = selection;
+        if (opening != null || !shell.Host.Connected || shell.Data is not { } map || shell.Host.Get<ProjectState>("project") is not { } project
             || !MainWindow.SamePath(project.Map, map.MapPath) || !MainWindow.SamePath(project.Repo, map.Repo)) return;
-        if (!await shell.Ask("refreshTasks") || narrow || shell.Data != map || shell.Host.Get<TaskState>("task") != null) return;
+        if (!await shell.Ask("refreshTasks") || selection != before || narrow || shell.Data != map || shell.Host.Get<TaskState>("task") != null) return;
         if (shell.Host.Get<TasksState>("tasks")?.Cards?.FirstOrDefault(c => c.Group is "running" or "waiting") is { } first)
-            await shell.Ask("openTask", new { id = first.Id });
+            await OpenAsync(first.Id);
+    }
+
+    /// <summary>Only the latest requested task can reveal its actions, including after a refused selection.</summary>
+    public async Task OpenAsync(string id)
+    {
+        backToList = false;
+        if (opening == id) return;
+        var requested = ++selection;
+        if (opening == null && shell.Host.Get<TaskState>("task")?.Id == id)
+        {
+            Refresh();
+            return;
+        }
+        opening = id;
+        Refresh();
+        try { await shell.Ask("openTask", new { id }); }
+        finally
+        {
+            if (selection == requested)
+            {
+                opening = null;
+                Refresh();
+            }
+        }
     }
 
     public bool ToggleTag(int index) => detailHost.Visibility == Visibility.Visible && tags.Toggle(index);
@@ -117,7 +144,7 @@ public sealed partial class TasksPage : UserControl
     {
         var all = shell.Host.Get<TasksState>("tasks");
         var task = shell.Host.Get<TaskState>("task");
-        ShowList(all, task?.Id);
+        ShowList(all, opening ?? task?.Id);
         // A narrow window shows the list or the task, never both squeezed together.
         layout.ColumnDefinitions[0].Width = narrow ? new GridLength(1, GridUnitType.Star) : new GridLength(280);
         layout.ColumnDefinitions[1].Width = narrow ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
@@ -126,6 +153,13 @@ public sealed partial class TasksPage : UserControl
         Grid.SetColumn(none, column);
         var listOnly = narrow && (task == null || backToList);
         listHost.Visibility = !narrow || listOnly ? Visibility.Visible : Visibility.Collapsed;
+        if (opening != null)
+        {
+            detailHost.Visibility = Visibility.Collapsed;
+            none.Visibility = listOnly ? Visibility.Collapsed : Visibility.Visible;
+            none.Child = Kit.Hint(Tr.T("tasks-reading"));
+            return;
+        }
         detailHost.Visibility = task != null && !listOnly ? Visibility.Visible : Visibility.Collapsed;
         none.Visibility = task == null && !narrow ? Visibility.Visible : Visibility.Collapsed;
         if (task == null)
@@ -257,8 +291,7 @@ public sealed partial class TasksPage : UserControl
             // A task that waits on the person opens where the decision is, as 待你决定 in the title bar does.
             // The list is drawn again for where that leads, so the card does not stay pressed on its own.
             if (waits != null) { button.IsChecked = selected; shell.OpenDecision(waits); return; }
-            if (shell.Host.Get<TaskState>("task")?.Id == card.Id) Refresh();
-            else if (!await shell.Ask("openTask", new { id = card.Id })) button.IsChecked = selected;
+            await OpenAsync(card.Id);
         };
         return button;
     }

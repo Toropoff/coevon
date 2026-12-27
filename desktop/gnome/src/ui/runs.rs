@@ -258,7 +258,7 @@ fn form(of: &ProposalItem) -> Form {
     let flow = !matches!(op.as_str(), "add_step" | "add_module" | "retire");
     let group = Rc::new(RefCell::new(
         Some(of.field("group").unwrap_or("links").to_owned())
-            .filter(|g| g != "")
+            .filter(|g| !g.is_empty())
             .unwrap_or("links".into()),
     ));
     let area = |label: &str, value: &str, mono: bool| {

@@ -8,6 +8,7 @@ mod trace;
 mod web;
 pub(crate) use sources::remember;
 pub use trace::{locate_error, TRACE_BYTES};
+pub(crate) use web::route_tree;
 
 use crate::Workspace;
 use archmap_core::{anchor_text::split_anchor, MapDocument};
@@ -321,11 +322,10 @@ pub fn edit_files(
 
 /// Which of `files` the map joins directly to one that may be edited, each with the name of the step or
 /// module that joins them. Steps that only follow each other in a stage are not joined: that is a reading order. What
-/// the code itself joins is in the index (`index::neighbors`). Files are relative to the repository.
+/// the code itself joins is in the index (`index::connected`). Files are relative to the repository.
 pub fn joined(
     doc: &MapDocument,
     ws: &Workspace,
-    chosen: &[String],
     allowed: &BTreeSet<String>,
     files: &BTreeSet<&str>,
 ) -> BTreeMap<String, String> {
@@ -338,34 +338,33 @@ pub fn joined(
                 .iter()
                 .map(|m| (m.id.as_str(), m.name.as_str(), &m.code)),
         );
-    let features = features(doc);
-    let selected: BTreeSet<&str> = features
-        .iter()
-        .filter(|g| chosen.contains(&g.id))
-        .flat_map(|g| g.ids.iter().map(String::as_str))
-        .collect();
     let mut open: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut holds: Vec<(&str, String)> = Vec::new();
+    let mut holds: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (id, title, code) in items {
         let on: BTreeSet<_> = code
             .iter()
             .filter_map(|a| local_name(a))
             .map(|f| crate::map_code::in_repo(&root, &f))
             .collect();
-        if selected.contains(id) || on.iter().any(|f| allowed.contains(f)) {
-            open.insert(id, if title.is_empty() { id } else { title });
+        // A selected stage may contain steps whose only files are shared with a locked stage.
+        let title = if title.is_empty() { id } else { title };
+        let has_allowed = on.iter().any(|f| allowed.contains(f));
+        if has_allowed {
+            open.insert(id, title);
         }
         for file in on {
             if files.contains(file.as_str()) {
-                holds.push((id, file));
+                if has_allowed {
+                    out.entry(file).or_insert_with(|| title.into());
+                } else {
+                    holds.entry(id).or_default().push(file);
+                }
             }
         }
     }
-    let mut out: BTreeMap<String, String> = BTreeMap::new();
-    for (id, file) in &holds {
-        if let Some(title) = open.get(id) {
-            out.entry(file.clone()).or_insert_with(|| (*title).into());
-        }
+    if holds.is_empty() || open.is_empty() {
+        return out;
     }
     for e in doc.edges() {
         if e.trace_only || e.kind == "seq" {
@@ -375,7 +374,7 @@ pub fn joined(
             let Some(title) = open.get(other.as_str()) else {
                 continue;
             };
-            for (_, file) in holds.iter().filter(|(id, _)| id == one) {
+            for file in holds.get(one.as_str()).into_iter().flatten() {
                 out.entry(file.clone()).or_insert_with(|| (*title).into());
             }
         }

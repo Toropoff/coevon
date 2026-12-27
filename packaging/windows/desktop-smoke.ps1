@@ -3,34 +3,7 @@ param([Parameter(Mandatory)][string]$Manager,
       [Parameter(Mandatory)][string]$FixtureMap)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class FixtureWindow {
- [DllImport("kernel32",SetLastError=true)] public static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
- [DllImport("kernel32",SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr proc,out uint code);
- [DllImport("kernel32")] public static extern bool CloseHandle(IntPtr proc);
- public delegate bool Visitor(IntPtr h, IntPtr l);
- [DllImport("user32")] static extern bool EnumWindows(Visitor cb,IntPtr l);
- [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
- [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
- [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder text,int n);
- [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder text,int n);
- [DllImport("user32",CharSet=CharSet.Unicode)] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
- public static IntPtr Find(uint processId) {
-  IntPtr found=IntPtr.Zero;
-  EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p);
-   if(p!=processId || !IsWindowVisible(h)) return true;
-   var cls=new StringBuilder(128);var text=new StringBuilder(512);
-   GetClassName(h,cls,cls.Capacity);GetWindowText(h,text,text.Capacity);
-   if(cls.ToString()!="WinUIDesktopWin32WindowClass" || !text.ToString().Contains("Coevon"))return true;
-   found=h;return false;
-  },IntPtr.Zero);return found;
- }
-
-}
-"@
+. "$PSScriptRoot/fixture-window.ps1"
 $fixture=Get-Content -LiteralPath $FixtureMap -Raw -Encoding UTF8 | ConvertFrom-Json
 $selected=[string]($fixture.stages | ForEach-Object { $_.nodes } | Select-Object -First 1).id
 if([string]::IsNullOrWhiteSpace($selected)){throw 'Fixture requires one business ID'}
@@ -50,12 +23,12 @@ try {
  do {
   $owned=Get-Process -Name coevon-desktop -ErrorAction SilentlyContinue |
    Where-Object {$_.Path -eq $expected -and $_.Id -notin $priorIds} | Select-Object -First 1
-  if($owned) { $handle=[FixtureWindow]::Find($owned.Id) }
+  if($owned) { $handle=[CoevonFixtureWindow]::Find($owned.Id,$windowTitle) }
   if($handle -ne [intptr]::Zero){break}
   Start-Sleep -Milliseconds 100
  } while([DateTime]::UtcNow -lt $deadline)
  if(!$owned -or $handle -eq [intptr]::Zero){throw 'Owned top-level window absent'}
- $nativeProcess=[FixtureWindow]::OpenProcess(0x101000,$false,$owned.Id)
+ $nativeProcess=[CoevonFixtureWindow]::OpenProcess(0x101000,$false,$owned.Id)
  if($nativeProcess -eq [intptr]::Zero){throw 'Cannot retain query handle to owned process'}
  $ae=[System.Windows.Automation.AutomationElement]
  $scope=[System.Windows.Automation.TreeScope]::Descendants
@@ -93,13 +66,13 @@ try {
  $taskHost=@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($owned.Id)" | Where-Object {$_.ExecutablePath -eq $hostExe})
  if($taskHost.Count -ne 1){throw "Expected one installed task host under the window, found $($taskHost.Count)"}
  [uint32]$ownerId=0
- [void][FixtureWindow]::GetWindowThreadProcessId($handle,[ref]$ownerId)
+ [void][CoevonFixtureWindow]::GetWindowThreadProcessId($handle,[ref]$ownerId)
  if($ownerId -ne $owned.Id -or $owned.HasExited -or $owned.Path -ne $expected){throw 'Owned window changed before close'}
  $elapsed=[Diagnostics.Stopwatch]::StartNew()
- if(![FixtureWindow]::PostMessage($handle,16,[intptr]::Zero,[intptr]::Zero) -or !$owned.WaitForExit(6000)){throw 'Owned window did not close'}
+ if(![CoevonFixtureWindow]::PostMessage($handle,16,[intptr]::Zero,[intptr]::Zero) -or !$owned.WaitForExit(6000)){throw 'Owned window did not close'}
  $elapsed.Stop()
  [uint32]$exitCode=259
- if(![FixtureWindow]::GetExitCodeProcess($nativeProcess,[ref]$exitCode) -or $exitCode -ne 0){throw "Desktop process exit $exitCode"}
+ if(![CoevonFixtureWindow]::GetExitCodeProcess($nativeProcess,[ref]$exitCode) -or $exitCode -ne 0){throw "Desktop process exit $exitCode"}
  $state=Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
  if($state.view -ne 'graph' -or $selected -notin $state.sel){throw 'Saved selection lost after close'}
  $left=[DateTime]::UtcNow.AddSeconds(15)
@@ -109,7 +82,7 @@ try {
    only_wm_close_posted=$true;one_installed_task_host=$true;task_host_left_with_window=$true;closed_cleanly=$true;exit_code=$exitCode;wm_close_ms=$elapsed.ElapsedMilliseconds;
    desktop_state_written_by_app=$true;persisted_view_after_exit='graph';persisted_business_id_after_exit=$selected} | ConvertTo-Json -Compress
 } finally {
- if($nativeProcess -ne [intptr]::Zero){[void][FixtureWindow]::CloseHandle($nativeProcess)}
+ if($nativeProcess -ne [intptr]::Zero){[void][CoevonFixtureWindow]::CloseHandle($nativeProcess)}
  if($owned -and !$owned.HasExited -and $owned.Path -eq $expected -and $owned.Id -notin $priorIds){
   $owned.Kill();$owned.WaitForExit()
  }

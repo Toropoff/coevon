@@ -26,7 +26,7 @@ use archmap_core::{
 };
 use clap::{Parser, Subcommand};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::Write as _,
     ops::Range,
     path::{Path, PathBuf},
@@ -48,6 +48,15 @@ struct Args {
     map_flags: oneshot::Flags,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+// A shell can exit successfully without executing anything. Reject an
+// empty --test before creating hooks or using it as acceptance evidence.
+fn test_command(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        return Err("expected a non-blank test command");
+    }
+    Ok(value.to_owned())
 }
 
 /// The command line as read: the command to run, with the options every command takes.
@@ -422,6 +431,8 @@ fn find_map(path: Option<PathBuf>) -> Result<PathBuf, String> {
         })
 }
 fn impact(
+    path: &Path,
+    bytes: &[u8],
     doc: &MapDocument,
     ws: &archmap_infra::Workspace,
     ids: Vec<String>,
@@ -449,7 +460,7 @@ fn impact(
         rendered.insert(token, begin..output.len());
     }
     // In a repo group, a change can reach the other repositories too.
-    if let Some(more) = across::impact_across(&ws.repo, doc, &ids, dir) {
+    if let Some(more) = across::impact_across(&ws.repo, path, bytes, doc, &ids, dir, &edges) {
         output.push_str(&more);
     }
     Ok(output)
@@ -471,24 +482,11 @@ fn render_impact(
         writeln!(output, "没有找到 {token}").unwrap();
         return;
     }
-    let start_ids = (starts.len() > 1).then(|| starts.iter().copied().collect::<HashSet<_>>());
-    let mut traced = HashSet::new();
-    let mut seen = HashSet::new();
-    let mut reached = Vec::new();
-    for start in starts {
-        if start_ids.is_some() && !traced.insert(start) {
-            continue;
-        }
-        for (id, _) in graph.trace(start, dir) {
-            let selected_start = match &start_ids {
-                Some(ids) => ids.contains(id.as_str()),
-                None => id == start,
-            };
-            if !selected_start && seen.insert(id.clone()) {
-                reached.push(id);
-            }
-        }
-    }
+    let mut reached: Vec<_> = graph
+        .trace_many(starts, dir)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     writeln!(output, "{token} {words} {} 处：", reached.len()).unwrap();
     reached.sort_by_key(|id| index.order(id).unwrap_or(usize::MAX));
     for id in reached {
@@ -1118,6 +1116,8 @@ fn run(mut args: Parsed) -> Result<(), String> {
             print!(
                 "{}",
                 impact(
+                    &full,
+                    &bytes,
                     &doc,
                     &archmap_infra::Workspace::bind(&full, &doc, args.repo.as_deref())?,
                     ids,

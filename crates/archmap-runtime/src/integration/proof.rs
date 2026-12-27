@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, path::Path};
 /// Tree identity covers modes and entries; raw hashes cover materialized bytes and filters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcceptedTree {
-    tree: String,
+    pub(super) tree: String,
     #[serde(default)]
     external_digest: Option<String>,
     files: Vec<(String, Option<String>)>,
@@ -28,11 +28,7 @@ impl AcceptedTree {
         {
             return Ok(false);
         }
-        if !git::run(
-            &w.repo,
-            &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
-        )?
-        .is_empty()
+        if !git::is_clean(&w.repo)?
             || git::text(&w.repo, &["symbolic-ref", "--short", "HEAD"])? != w.branch
             || git::text(&w.repo, &["rev-parse", "HEAD^{tree}"])? != self.tree
         {

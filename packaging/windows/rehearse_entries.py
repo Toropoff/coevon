@@ -5,9 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import zipfile
+
+from rehearse import capture
 
 
 def sha(path):
@@ -42,7 +43,7 @@ def main():
         old = menu/"架构地图.lnk"
         old.write_bytes(b"legacy shortcut sentinel")
         def run(exe, *cmd, expected_success=True, environment=env):
-            r = subprocess.run([exe, *cmd], cwd=area, env=environment, capture_output=True, timeout=45)
+            r = capture([exe, *cmd], cwd=area, env=environment, timeout=45)
             if (r.returncode == 0) != expected_success:
                 raise RuntimeError((r.stderr+r.stdout).decode("utf8",errors="replace"))
             return r.stdout.decode("utf8",errors="replace")

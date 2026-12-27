@@ -49,6 +49,7 @@ public sealed partial class MainWindow : Window, IShell
     CancellationTokenSource? loading;
     string? mapPath, repoPath;
     bool firstLoad = true, navSync;
+    readonly SemaphoreSlim mapSwitch = new(1, 1);
     string view = "graph";
 
     public MapData? Data { get; private set; }
@@ -67,9 +68,9 @@ public sealed partial class MainWindow : Window, IShell
     {
         this.options = options;
         InitializeComponent();
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
-        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+        // The native title bar is valid before the first XAML layout, even
+        // if the user minimizes the window immediately after activation.
+        AppWindow.Changed += OnCaptionWindowChanged;
         SystemBackdrop = new MicaBackdrop { Kind = Microsoft.UI.Composition.SystemBackdrops.MicaKind.Base };
         var ico = Path.Combine(AppContext.BaseDirectory, "Assets", "archmap.ico");
         if (File.Exists(ico)) AppWindow.SetIcon(ico);
@@ -139,7 +140,18 @@ public sealed partial class MainWindow : Window, IShell
         activityTimer = new(q, TimeSpan.FromMilliseconds(350), () => _ = ReadActivity());
         Root.PreviewKeyDown += OnPreviewKeyDown;
         Root.ActualThemeChanged += (_, _) => { graph.Refresh(); details.Rebuild(); };
-        Closed += (_, _) => { guide.ClearProject(); overlayRead?.Cancel(); activityWatch?.Dispose(); chat.SaveDraft(); SaveState(); SaveWindow(); Host.Dispose(); };
+        Closed += (_, _) =>
+        {
+            reloadTimer.Stop();
+            loading?.Cancel();
+            guide.ClearProject();
+            overlayRead?.Cancel();
+            activityWatch?.Dispose();
+            saveTimer.Stop();
+            if (!closeConfirmed) { chat.SaveDraft(); StoreState(); }
+            SaveWindow();
+            Host.Dispose();
+        };
         Info.Closed += (_, _) => infoTimer.Stop();
         ProjectMenu.Opening += (_, _) => FillRecent();
         WireHost();
@@ -161,6 +173,7 @@ public sealed partial class MainWindow : Window, IShell
         AppTitleBar.SizeChanged += (_, _) => FitCaptionGap();
         Root.Loaded += (_, _) =>
         {
+            RequestCaption();
             FitCaptionGap();
             Root.XamlRoot.Changed += (_, _) => FitCaptionGap();
             OpenCheckWhenReady();
@@ -189,9 +202,53 @@ public sealed partial class MainWindow : Window, IShell
 
     // ------------------------------------------------------------------ window placement
 
+    bool captionReady, captionQueued;
+
+    void OnCaptionWindowChanged(AppWindow sender, AppWindowChangedEventArgs args) => RequestCaption();
+
+    void RequestCaption()
+    {
+        if (captionReady || captionQueued || !Root.IsLoaded) return;
+        // Extending content into a minimized non-client area during the
+        // initial layout can terminate WinUI with E_INVALIDARG. Run after
+        // layout, check again on restoration and install the bar only once.
+        captionQueued = DispatcherQueue.TryEnqueue(() => App.Guard(() =>
+        {
+            captionQueued = false;
+            if (!Root.IsLoaded || closeConfirmed || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized }
+                || IsIconic(WindowNative.GetWindowHandle(this))) return;
+            captionReady = true;
+            AppWindow.Changed -= OnCaptionWindowChanged;
+            ExtendsContentIntoTitleBar = true;
+            SetTitleBar(AppTitleBar);
+            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            FitCaptionGap();
+        }));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Placement
+    {
+        public uint Length, Flags, Show;
+        public int MinX, MinY, MaxX, MaxY, Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr hwnd, ref Placement placement);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
 
-    double Scale => GetDpiForWindow(WindowNative.GetWindowHandle(this)) / 96.0;
+    double Scale
+    {
+        get
+        {
+            var dpi = GetDpiForWindow(WindowNative.GetWindowHandle(this));
+            return dpi == 0 ? 1 : dpi / 96.0;
+        }
+    }
+
+    const int MinimumWidth = 760, MinimumHeight = 520;
+    int normalWidth, normalHeight;
+    bool restoreMaximized;
 
     static string WindowFile => Path.Combine(Engine.LocalBase, "window.json");
 
@@ -203,7 +260,8 @@ public sealed partial class MainWindow : Window, IShell
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllText(WindowFile));
-            if (doc.RootElement.TryGetProperty("language", out var language) && language.ValueKind == JsonValueKind.String)
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("language", out var language) && language.ValueKind == JsonValueKind.String)
                 choice = language.GetString() ?? "";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
@@ -233,13 +291,25 @@ public sealed partial class MainWindow : Window, IShell
             catch { }
         }
         var s = Scale;
-        AppWindow.Resize(new SizeInt32((int)(w * s), (int)(h * s)));
         var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-        AppWindow.Move(new PointInt32(area.X + Math.Max(0, (area.Width - (int)(w * s)) / 2), area.Y + Math.Max(0, (area.Height - (int)(h * s)) / 2)));
+        // Older builds sometimes saved the dimensions of a minimized icon.
+        // Also fit a saved window that used to live on a larger display.
+        if (options.Shot == null)
+        {
+            w = Math.Clamp(w >= MinimumWidth ? w : options.Width, MinimumWidth, Math.Max(MinimumWidth, (int)(area.Width / s)));
+            h = Math.Clamp(h >= MinimumHeight ? h : options.Height, MinimumHeight, Math.Max(MinimumHeight, (int)(area.Height / s)));
+        }
+        normalWidth = w;
+        normalHeight = h;
+        restoreMaximized = maximized;
+        var width = (int)(w * s);
+        var height = (int)(h * s);
+        AppWindow.Resize(new SizeInt32(width, height));
+        AppWindow.Move(new PointInt32(area.X + Math.Max(0, (area.Width - width) / 2), area.Y + Math.Max(0, (area.Height - height) / 2)));
         if (AppWindow.Presenter is OverlappedPresenter op)
         {
-            op.PreferredMinimumWidth = (int)(760 * s);
-            op.PreferredMinimumHeight = (int)(520 * s);
+            op.PreferredMinimumWidth = (int)(MinimumWidth * s);
+            op.PreferredMinimumHeight = (int)(MinimumHeight * s);
             if (maximized) op.Maximize();
         }
     }
@@ -292,10 +362,22 @@ public sealed partial class MainWindow : Window, IShell
         if (options.Shot != null) return;
         try
         {
-            var max = AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized };
-            var s = Scale;
-            Directory.CreateDirectory(Engine.LocalBase);
-            File.WriteAllText(WindowFile, JsonSerializer.Serialize(new { w = (int)(AppWindow.Size.Width / s), h = (int)(AppWindow.Size.Height / s), max, theme = savedTheme, motion = Motion.Choice, requirements = requirementMarks, assembly = assemblyTarget, language = Tr.Choice }));
+            var placement = new Placement { Length = (uint)Marshal.SizeOf<Placement>() };
+            if (GetWindowPlacement(WindowNative.GetWindowHandle(this), ref placement))
+            {
+                var s = Scale;
+                int w = (int)Math.Round((placement.Right - placement.Left) / s);
+                int h = (int)Math.Round((placement.Bottom - placement.Top) / s);
+                if (w >= MinimumWidth && h >= MinimumHeight) (normalWidth, normalHeight) = (w, h);
+                const uint maximized = 3, restoreToMaximized = 2;
+                restoreMaximized = placement.Show == maximized || (placement.Flags & restoreToMaximized) != 0;
+            }
+            AppState.WriteFile(WindowFile, new
+            {
+                w = normalWidth, h = normalHeight, max = restoreMaximized,
+                theme = savedTheme, motion = Motion.Choice, requirements = requirementMarks,
+                assembly = assemblyTarget, language = Tr.Choice
+            });
         }
         catch { }
     }
@@ -304,26 +386,62 @@ public sealed partial class MainWindow : Window, IShell
 
     public async Task OpenMap(string path, string? repo = null, bool openedInHost = false)
     {
+        await mapSwitch.WaitAsync();
+        try
+        {
+            if (closeConfirmed) return;
+            chat.IsEnabled = details.IsEnabled = todo.IsEnabled = false;
+            await OpenMapCore(path, repo, openedInHost);
+        }
+        finally
+        {
+            chat.IsEnabled = details.IsEnabled = todo.IsEnabled = true;
+            mapSwitch.Release();
+        }
+    }
+
+    async Task OpenMapCore(string path, string? repo, bool openedInHost)
+    {
         var p = path;
         if (Directory.Exists(p)) p = Path.Combine(p, "docs", "arch-map.json");
         p = Path.GetFullPath(p);
-        if (mapPath != null) { chat.SaveDraft(); SaveState(); }
+        var nextRepo = string.IsNullOrWhiteSpace(repo) ? null : Path.GetFullPath(repo);
+        if (mapPath != null)
+        {
+            if (StoreState() is { } problem && !await DiscardState(problem))
+            {
+                if (openedInHost) await OpenInHost(mapPath);
+                return;
+            }
+            if (!openedInHost)
+            {
+                if (!Host.Connected && (chat.PendingDraft || todo.PendingEdits)
+                    && !await DiscardState(Tr.T("host-background-service-isn-t-2"))) return;
+                // The host can refuse a switch when an earlier draft cannot
+                // be saved. Keep the current map, selection and history until
+                // it has accepted this particular project.
+                if (Host.Connected)
+                {
+                    if (!await todo.SaveEditsAsync() || !await chat.SaveNowAsync(flush: false)
+                        || !await SelectProject(p, nextRepo)) return;
+                    chat.AcceptProject();
+                    openedInHost = true;
+                }
+            }
+        }
         overlayRead?.Cancel();
         lastActivity = null;
         newModuleId = null;
         mapPath = p;
-        repoPath = string.IsNullOrWhiteSpace(repo) ? null : Path.GetFullPath(repo);
+        repoPath = nextRepo;
         if (!walkingTrail) Trail(p, repoPath);
         Data = null;
         guide.ClearProject();
-        State = AppState.Load(p);
+        saveTimer.Stop();
+        todo.DiscardEdits();
+        State = new();
         sel = new(); SelSet = new(); TraceDir = null; Traced = new(); FocusId = null; anchor = null;
         firstLoad = true;
-        if (options.View == null) SetView(options.Select != null || options.Trace != null ? "graph" : State.View, animate: false);
-        graph.AllEdges = State.AllEdges;
-        AllEdgesBtn.IsChecked = State.AllEdges;
-        if (options.Agent) State.Details = true;
-        LayoutPane();
         var load = Reload(external: false);
         if (Host.Connected && openedInHost)
         {
@@ -356,18 +474,39 @@ public sealed partial class MainWindow : Window, IShell
         catch (Exception e)
         {
             Loading.IsActive = false;
+            if (Data == null && options.Shot is { } shot)
+            {
+                Shot.Fail(shot, e);
+                Close();
+                return;
+            }
             if (Data == null) ShowEmpty(true, e.Message);
             else ShowMessage(Tr.T("main-reading-again-failed-so", ("message", e.Message)), error: true);
             return;
         }
         if (cts.IsCancellationRequested) return;
         Loading.IsActive = false;
+        if (Data is { } current && (current.StateKey != d.StateKey || !SamePath(current.Repo, d.Repo)
+            || !SamePath(current.DiskPath("."), d.DiskPath("."))))
+        {
+            ShowMessage(Tr.T("map-watch-outside-change-switched-map"), error: true);
+            return;
+        }
         Apply(d, external);
     }
 
     void Apply(MapData d, bool external)
     {
         var first = firstLoad;
+        if (first)
+        {
+            State = AppState.Load(d.StateKey);
+            if (options.View == null) SetView(options.Select != null || options.Trace != null ? "graph" : State.View, animate: false);
+            graph.AllEdges = State.AllEdges;
+            AllEdgesBtn.IsChecked = State.AllEdges;
+            if (options.Agent) State.Details = true;
+            LayoutPane();
+        }
         firstLoad = false;
         // The place given on the command line is for the first map. A map opened later in this window has its own saved place.
         var (select, trace) = (options.Select, options.Trace);
@@ -444,7 +583,7 @@ public sealed partial class MainWindow : Window, IShell
             var token = raw.Trim();
             var parts = token.Split(new[] { "--", "–", "..", "~" }, StringSplitOptions.None);
             if (parts.Length != 2 && token.Count(c => c == '-') == 1 && !d.Has(token)) parts = token.Split('-');
-            if (parts.Length == 2 && d.Has(parts[0]) && d.Has(parts[1]) && d.IsStep(parts[0]))
+            if (parts.Length == 2 && d.IsStep(parts[0]) && d.IsStep(parts[1]))
             {
                 var order = d.Nodes.Select(n => n.Id).ToList();
                 int a = order.IndexOf(parts[0]), b = order.IndexOf(parts[1]);
@@ -978,13 +1117,26 @@ public sealed partial class MainWindow : Window, IShell
 
     void SaveState()
     {
+        if (StoreState() is { } problem) ShowMessage(problem, error: true);
+    }
+
+    string? StoreState()
+    {
         // Until the map has loaded, the selection is empty, and saving that would replace what was remembered.
-        if (mapPath == null || firstLoad) return;
+        if (Data is not { } map || firstLoad) return null;
         State.View = view;
         State.Sel = sel;
         State.AllEdges = graph.AllEdges;
-        State.Save(mapPath);
+        return State.Save(map.StateKey) switch
+        {
+            StateSave.Conflict => Tr.T("window-state-conflict"),
+            StateSave.Unavailable => Tr.T("window-state-unavailable"),
+            _ => null,
+        };
     }
+
+    Task<bool> DiscardState(string problem) =>
+        Confirm(Tr.T("window-state-unsaved"), problem, Tr.T("window-state-discard"));
 
     // ------------------------------------------------------------------ event handlers
 
@@ -1038,7 +1190,12 @@ public sealed partial class MainWindow : Window, IShell
         // The user may already have chosen a map while the host was starting.
         if (mapPath != null) return;
         if (recent.FirstOrDefault() is { } last) await OpenMap(last.Map, last.Repo);
-        else ShowEmpty(true);
+        else
+        {
+            ShowEmpty(true);
+            // With a new profile there is no first map load to start capture.
+            if (options.Shot is { } shot) await TakeShot(shot);
+        }
     }
 
     /// <summary>For a map kept outside its code: ties it to a checkout, and the recent list keeps the pair.</summary>
@@ -1272,12 +1429,25 @@ public sealed partial class MainWindow : Window, IShell
 
     async Task TakeShot(string path)
     {
-        if (AppWindow.Presenter is OverlappedPresenter op) op.IsAlwaysOnTop = true;
-        var delay = int.TryParse(Environment.GetEnvironmentVariable("ARCHMAP_SHOT_DELAY"), out var ms) ? ms : 1600;
-        await Task.Delay(delay);
-        try { Shot.Capture(WindowNative.GetWindowHandle(this), path); }
-        catch (Exception e) { File.WriteAllText(path + ".error.txt", e.ToString()); }
-        Close();
+        try
+        {
+            if (SamePath(mapPath, path) || SamePath(Data?.Doc.Map, path))
+                throw new IOException("The preview cannot replace its map");
+            var delay = int.TryParse(Environment.GetEnvironmentVariable("ARCHMAP_SHOT_DELAY"), out var ms) && ms >= 0 ? ms : 1600;
+            await Task.Delay(delay);
+            if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } op)
+            {
+                op.Restore(false);
+                await Task.Delay(250);
+            }
+            // Mica is supplied by the compositor, outside the XAML tree.
+            Root.Background = new SolidColorBrush(Root.ActualTheme == ElementTheme.Dark
+                ? Windows.UI.Color.FromArgb(255, 32, 32, 32) : Windows.UI.Color.FromArgb(255, 243, 243, 243));
+            Root.UpdateLayout();
+            await Shot.CaptureAsync(Root, path);
+        }
+        catch (Exception e) { Shot.Fail(path, e); }
+        finally { Close(); }
     }
 }
 

@@ -73,24 +73,9 @@ public sealed partial class MainWindow
 
     public async Task AskAboutFunction(JsonElement f)
     {
-        if (Data == null || askingAbout) return;
-        // A reply being written keeps its conversation as it is.
-        if (Host.Get<ChatState>("chat") is { Live: not null })
-        {
-            ShowMessage(Tr.T("drillin-reply-being-written-ask"));
-            OpenChat();
-            return;
-        }
-        var steps = FunctionSteps(f);
-        if (steps.Count > 0)
-        {
-            Select(steps);
-            await AskAbout("Ask");
-        }
-        else OpenChat("Ask");
-        await Ask("chatContext", new { addFile = Str(f, "file") });
-        await Ask("chatDraft", new { text = Tr.T("drillin-about-function", ("str", Str(f, "short")), ("str2", Str(f, "file")), ("lines", Lines(f))) });
-        chat.FocusInput();
+        if (Data is not { } map) return;
+        var prompt = Tr.T("drillin-about-function", ("str", Str(f, "short")), ("str2", Str(f, "file")), ("lines", Lines(f)));
+        await PrepareQuestion(map, FunctionSteps(f), prompt, Str(f, "file"));
     }
 
     /// <summary>
@@ -187,6 +172,19 @@ public sealed partial class MainWindow
 
     void SendDrill()
     {
+        // The inspector and its change order use the map selection. Opening
+        // details, following a sibling and going back must all agree with it.
+        if (Data is { } d && drillPath.LastOrDefault() is { } place && (string?)place["id"] is { } id)
+        {
+            List<string>? selection = (string?)place["kind"] switch
+            {
+                "step" when d.IsStep(id) => [id],
+                "module" when d.IsMod(id) => [id],
+                "stage" when d.StageById.TryGetValue(id, out var stage) => stage.Nodes.Select(n => n.Id).ToList(),
+                _ => null,
+            };
+            if (selection != null && !sel.SequenceEqual(selection)) Select(selection);
+        }
         var path = new JsonArray(drillPath.Select(t => (JsonNode)t.DeepClone()).ToArray());
         _ = Ask("drill", new { path });
         ShowDrill();

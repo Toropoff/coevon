@@ -32,6 +32,8 @@ pub enum Event {
     Lost(String),
 }
 
+type Listener = Rc<dyn Fn(Event)>;
+
 #[derive(Default)]
 pub struct Host {
     process: RefCell<Option<(gio::Subprocess, async_channel::Sender<String>)>>,
@@ -40,7 +42,7 @@ pub struct Host {
     next: Cell<i64>,
     connected: Cell<bool>,
     closing: Cell<bool>,
-    listener: RefCell<Option<Rc<dyn Fn(Event)>>>,
+    listener: RefCell<Option<Listener>>,
 }
 
 /// A program installed with this one: beside it, where a package keeps private programs, or on the path.
@@ -78,6 +80,9 @@ impl Host {
     }
 
     pub async fn start(self: &Rc<Self>) -> Result<(), String> {
+        if self.closing.get() {
+            return Err(tr!("host-background-service-isn-t-2"));
+        }
         if self.connected() {
             return Ok(());
         }
@@ -92,13 +97,17 @@ impl Host {
         // Requests are written by one task, so they keep the order the person made them in.
         let (send, lines) = async_channel::unbounded::<String>();
         let input = child.stdin_pipe().expect("piped");
+        let writer = Rc::downgrade(self);
+        let target = child.clone();
         glib::spawn_future_local(async move {
             while let Ok(line) = lines.recv().await {
-                if input
+                let written = input
                     .write_all_future(line.into_bytes(), glib::Priority::DEFAULT)
-                    .await
-                    .is_err()
-                {
+                    .await;
+                if !matches!(written, Ok((data, size, None)) if size == data.len()) {
+                    if let Some(host) = writer.upgrade() {
+                        host.ended(&target, &tr!("host-background-service-disconnected-so"));
+                    }
                     break;
                 }
             }
@@ -146,7 +155,11 @@ impl Host {
                     host.receive(message);
                 }
             }
-            let detail = errors.await.unwrap_or_default();
+            let detail = glib::future_with_timeout(Duration::from_secs(1), errors)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             if let Some(r) = ready.take() {
                 let _ = r.send(Err(if detail.is_empty() {
                     tr!("host-background-service-quit-as")
@@ -163,6 +176,9 @@ impl Host {
         if let Err(problem) = ready {
             child.force_exit();
             return Err(problem);
+        }
+        if self.closing.get() || !self.is_current(&child) {
+            return Err(tr!("host-background-service-quit-as"));
         }
         self.connected.set(true);
         Ok(())

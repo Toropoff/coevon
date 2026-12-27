@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The path without `.` and `..`, made absolute, whether or not anything is there.
 public func fullPath(_ path: String) -> String {
@@ -75,6 +80,8 @@ public struct SavedTest: Record {
     public init(program: String, args: [String], timeout: Int) { (self.program, self.args, self.timeout) = (program, args, timeout) }
 }
 
+public enum StateSaveError: Error { case conflict, unavailable }
+
 public struct MapState: Equatable {
     public var sel: [String] = []
     public var view = "guide"
@@ -93,7 +100,10 @@ public struct MapState: Equatable {
         return stateFolder.appendingPathComponent("maps/\(name).json")
     }
     public init(map: String) {
-        guard let f = readJSON(Self.file(map).path), f.object != nil else { return }
+        self.init(value: readJSON(Self.file(map).path) ?? .null)
+    }
+    private init(value f: JSON) {
+        guard f.object != nil else { return }
         sel = f.at("sel")
         let page = f["view"].word
         if !page.isEmpty {
@@ -108,16 +118,69 @@ public struct MapState: Equatable {
         overview = f.at("overview")
         tests = f.at("tests")
     }
-    public func save(map: String) {
+    private var snapshot: JSON {
         let tests = Ordered(
             tests.map { ($0.key, ["program": JSON($0.value.program), "args": JSON($0.value.args), "timeout": .int($0.value.timeout)] as JSON) })
-        write(
-            Self.file(map),
-            [
-                "sel": JSON(sel), "view": JSON(view), "action": JSON(action), "goals": JSON(goals), "note": JSON(note),
-                "details": .bool(details), "pane_width": .double(paneWidth), "all_edges": .bool(allEdges), "overview": .bool(overview),
-                "tests": .object(tests),
-            ])
+        return [
+            "sel": JSON(sel), "view": JSON(view), "action": JSON(action), "goals": JSON(goals), "note": JSON(note),
+            "details": .bool(details), "pane_width": .double(paneWidth), "all_edges": .bool(allEdges), "overview": .bool(overview),
+            "tests": .object(tests),
+        ]
+    }
+
+    // An order and its target travel together. Test commands are independent.
+    func merged(over file: JSON, since saved: MapState) throws -> JSON {
+        guard var fields = file.object else { throw StateSaveError.unavailable }
+        var disk = MapState(value: file)
+        func edited(_ a: MapState, _ b: MapState) -> Bool {
+            a.action != b.action || a.goals != b.goals || a.note != b.note
+        }
+        let theirs = edited(disk, saved)
+        if edited(self, saved) {
+            if theirs && (edited(self, disk) || sel != disk.sel) { throw StateSaveError.conflict }
+            (disk.action, disk.goals, disk.note, disk.sel) = (action, goals, note, sel)
+        } else if !theirs && sel != saved.sel {
+            disk.sel = sel
+        }
+        if view != saved.view { disk.view = view }
+        if details != saved.details { disk.details = details }
+        if paneWidth != saved.paneWidth { disk.paneWidth = paneWidth }
+        if allEdges != saved.allEdges { disk.allEdges = allEdges }
+        if overview != saved.overview { disk.overview = overview }
+        for name in saved.tests.keys + tests.keys {
+            let original = saved.tests[name], local = tests[name], current = disk.tests[name]
+            if local == original || local == current { continue }
+            guard original == current else { throw StateSaveError.conflict }
+            disk.tests[name] = local
+        }
+        if let known = disk.snapshot.object {
+            for (key, value) in known { fields[key] = value }
+        }
+        return .object(fields)
+    }
+
+    public func save(map: String, since saved: inout MapState) throws {
+        try save(to: Self.file(map), since: &saved)
+    }
+
+    func save(to file: URL, since saved: inout MapState) throws {
+        if self == saved && FileManager.default.fileExists(atPath: file.path) { return }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Lock a stable sibling, since the JSON itself is replaced atomically.
+        let fd = open(file.deletingPathExtension().appendingPathExtension("lock").path, O_RDWR | O_CREAT, 0o600)
+        guard fd >= 0 else { throw StateSaveError.unavailable }
+        defer { _ = close(fd) }
+        guard lockf(fd, F_TLOCK, 0) == 0 else { throw StateSaveError.unavailable }
+        let output: JSON
+        do {
+            let bytes = try Data(contentsOf: file)
+            guard let raw = JSON(parsing: bytes) else { throw StateSaveError.unavailable }
+            output = try merged(over: raw, since: saved)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            output = snapshot
+        }
+        try Data(output.description.utf8).write(to: file, options: .atomic)
+        saved = self
     }
 }
 

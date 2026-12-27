@@ -9,6 +9,7 @@ public sealed record Labelled(string Tone, string Text);
 public sealed record ProjectState(string Name, string Map, string Repo, string Label, string Revision, string? ActivityRoot,
     Dictionary<string, List<string>>? Owners, Dictionary<string, string> Roles, ProjectMapState? MapState = null)
 {
+    public string Identity => Map + "\0" + Repo;
     public string RoleName(string id) => Roles.GetValueOrDefault(id, id);
 }
 
@@ -25,7 +26,7 @@ public sealed record RepoItem(string Name, string Short, string Color, string? U
     bool Dirty, int Behind, int Ahead, bool Alone, string? Busy, string? Problem, RepoPulled? Pulled, bool MapOnly = false);
 public sealed record RepoPulled(string From, string To);
 /// <summary>The assembly order being written for a new project, or the last one.</summary>
-public sealed record AssemblyState(string State, string? Text, string? Problem, List<string>? Files = null, List<SourceChanged>? SourcesChanged = null);
+public sealed record AssemblyState(string State, string? Text, string? Problem, List<string>? Files = null, List<SourceChanged>? SourcesChanged = null, string? Revision = null);
 /// <summary>What a step would take along if added to a new project: its files and lines, each function, the steps it
 /// needs; "reading" while the code is read.</summary>
 public sealed record TakePreviewState(string Key, string State, int Files, long Lines, List<TakeFunction>? Functions,
@@ -70,7 +71,7 @@ public sealed record CreatingState(long Asked, string State, string? Problem, do
     string? Name = null, long Started = 0, bool Aside = false, string? Map = null, string? Repo = null, string? Source = null);
 public sealed record CreatingSummary(int Stages, int Steps, int Files, int Covered, bool Overview = false);
 /// <summary>A map update an agent handed in: the items left to decide, or why the whole update was refused.</summary>
-public sealed record MapUpdateState(List<MapUpdateItem>? Items, string? Problem);
+public sealed record MapUpdateState(List<MapUpdateItem>? Items, string? Problem, string? Revision = null);
 public sealed record MapUpdateItem(string Key, string Kind, string Title, List<string>? Before, List<string>? After, string? Refused);
 
 public sealed record RepoState(string Tone, string Text, string Hint, long? CheckedAt, bool Checking);
@@ -78,9 +79,9 @@ public sealed record RepoState(string Tone, string Text, string Hint, long? Chec
 public sealed record TodoWork(bool WritesMap, string Files);
 public sealed record MapTodo(string Kind, string Title, List<string> Steps);
 public sealed record TodoItem(string Key, string Step, string? Title, bool Checked, string Note, List<string> Roles,
-    List<string> Targets, TodoWork? Work, Basket? Basket, bool Editable, MapTodo? Map = null);
+    List<string> Targets, TodoWork? Work, Basket? Basket, bool Editable, MapTodo? Map = null, string? TargetProblem = null, string? NoteKey = null);
 public sealed record RoleSplit(string Role, List<string> Steps);
-public sealed record TodoState(List<TodoItem> Items, int Selected, List<RoleSplit> Split, List<string> Unowned, bool Preparing);
+public sealed record TodoState(List<TodoItem> Items, int Selected, List<RoleSplit> Split, List<string> Unowned, bool Preparing, string? Revision = null);
 
 public sealed class RoleSetting
 {
@@ -184,7 +185,8 @@ public sealed record ContextItem(string Kind, string Label, int Bytes, bool Secr
 public sealed record ContextPreview(List<ContextItem> Items, int Total, int Limit, string Access, string? Problem);
 public sealed record ChatState(string Mode, bool History, string Provider, string ProviderName, string Model, string Effort,
     List<string> Models, List<string> Efforts, string Catalog, bool CatalogBusy, string Draft, List<string> Steps,
-    List<string> Files, int? FeedbackTo, int Page, int Pages, List<ChatTurn> Turns, LiveTurn? Live, ContextPreview? Context = null);
+    List<string> Files, int? FeedbackTo, int Page, int Pages, List<ChatTurn> Turns, LiveTurn? Live, ContextPreview? Context = null,
+    string? ProjectKey = null, bool Busy = false);
 
 public sealed record NamedStep(string Id, string Title);
 public sealed record ActivityDiagnostic(string Text, string? Raw);

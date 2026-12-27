@@ -22,11 +22,7 @@ pub fn confirm(
         .ok_or("choices must be an object")?
         .clone();
     let index = Index::refresh(&Index::installed(), ws)?;
-    let clean = git::run(
-        &ws.repo,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?
-    .is_empty();
+    let clean = git::is_clean(&ws.repo)?;
     let mut owner_ptr = None;
     for (i, s) in doc["stages"].as_array().into_iter().flatten().enumerate() {
         for (j, n) in s["nodes"].as_array().into_iter().flatten().enumerate() {

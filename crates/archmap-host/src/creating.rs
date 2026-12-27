@@ -22,9 +22,13 @@ type Made = Result<(Value, Option<Index>), String>;
 pub enum Destination {
     New,
     /// The settings key before the empty map is replaced, including its checkout binding.
-    PickedEmpty(PathBuf),
+    PickedEmpty {
+        key: PathBuf,
+        revision: String,
+    },
     RedrawOpen {
         key: PathBuf,
+        revision: String,
         repo: PathBuf,
     },
 }

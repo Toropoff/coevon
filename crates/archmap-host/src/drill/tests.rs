@@ -163,6 +163,23 @@ fn map(doc: &MapDocument) -> MapPart<'_> {
 }
 
 #[test]
+fn the_path_names_identical_titles_only_once() {
+    let doc: MapDocument = serde_json::from_value(json!({"stages":[
+        {"id":"Shop","name":"Shop","nodes":[
+            {"id":"orders","title":"orders"},{"id":"P2","title":"Pay"}
+        ]}
+    ]}))
+    .unwrap();
+    let part = map(&doc);
+    assert_eq!(part.step_label("orders"), "orders");
+    assert_eq!(part.step_label("P2"), "P2 Pay");
+    assert_eq!(
+        super::layers::label(&part, &json!({"kind":"stage","id":"Shop"})),
+        "Shop"
+    );
+}
+
+#[test]
 fn a_step_uses_a_unique_line_hint_but_keeps_the_picker_when_it_goes_stale() {
     let (mut doc, mut g) = (doc(), fake());
     g.functions.push(f("src/orders.py", "create", 50, 59));
@@ -363,10 +380,33 @@ fn changes_in_files_named_in_any_language_are_found() {
     let found = scan(&Places {
         repo: repo.to_owned(),
         tasks: Vec::new(),
-        who: String::new(),
     });
+    assert!(found.checkout_problem.is_none());
+    let found = found.changes;
     assert_eq!(found["src/订单.py"], [(2, 2, "work")]);
     assert_eq!(found["src/新的 文件.py"], [(1, u64::MAX, "work")]);
+    // A task can disappear between polling the task list and reading its
+    // files. Neither that nor a bad task base should hide the checkout.
+    let mixed = scan(&Places {
+        repo: repo.to_owned(),
+        tasks: vec![
+            (repo.join("removed"), "HEAD".into()),
+            (repo.to_owned(), "not-a-base".into()),
+            (repo.to_owned(), "HEAD".into()),
+        ],
+    });
+    assert!(mixed.checkout_problem.is_none() && mixed.task_problem.is_some());
+    assert_eq!(
+        mixed.changes["src/订单.py"],
+        [(2, 2, "work"), (2, 2, "task")]
+    );
+    let plain = tempfile::tempdir().unwrap();
+    let task = scan(&Places {
+        repo: plain.path().to_owned(),
+        tasks: vec![(repo.to_owned(), "HEAD".into())],
+    });
+    assert!(task.checkout_problem.is_none() && task.task_problem.is_none());
+    assert_eq!(task.changes["src/新的 文件.py"], [(1, u64::MAX, "task")]);
 }
 
 #[test]
@@ -422,6 +462,17 @@ diff --git a/src/gone.py b/src/gone.py
     mark(&mut layer, &changes);
     assert_eq!(layer["functions"][0]["changed"], "work");
     assert!(layer["functions"][1].get("changed").is_none());
+    changes.insert(
+        "src/page.cs".into(),
+        vec![(9, 10, "work"), (11, 12, "task")],
+    );
+    let mut layer = json!({"functions": [
+        {"file": "src/page.cs", "line": 1, "endLine": 100},
+        {"file": "src/page.cs", "line": 10, "endLine": 20},
+    ]});
+    mark(&mut layer, &changes);
+    assert_eq!(layer["functions"][0]["changed"], "work");
+    assert_eq!(layer["functions"][1]["changed"], "task");
 }
 
 #[test]

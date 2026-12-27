@@ -1,9 +1,7 @@
 //! Everything the window shows and changes, with no window in it.
 use crate::{
     activity_work, chat, checks, dispatch, host_actions, map_watch,
-    project::{
-        self, Prefs, Project, Todo, legacy::Basket, load_settings, save_settings, settings_path,
-    },
+    project::{self, Prefs, Project, Todo, legacy::Basket, settings_path},
     repo_status::RepoStatus,
     source_links, task_info,
     task_view::{self, Detail, Listing},
@@ -22,11 +20,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn save_error(e: std::io::Error) -> String {
+    say("hsession-project-preferences-couldn-t-2", &[("e", &e)])
+}
+
 pub struct Session {
     pub wake: Wake,
     pub team: crate::team::Team,
     pub project: Option<Project>,
     pub prefs: Prefs,
+    /// This window’s last successfully saved or loaded state.
+    saved_prefs: project::SavedPrefs,
     pub watcher: Option<map_watch::Watcher>,
     pub source_pending: Option<source_links::Pending>,
     pub symbols: Arc<source_links::SymbolCache>,
@@ -74,6 +78,10 @@ pub struct Session {
     /// One-time events such as "copy this" or "go to the task page".
     pub events: Vec<Value>,
     pending_save: Option<Instant>,
+    retry_save: bool,
+    /// Only an explicit open that reported a merge conflict can offer a
+    /// reload. A timer or an unrelated action cannot discard local edits.
+    reload_offered: bool,
 }
 
 impl Session {
@@ -83,6 +91,7 @@ impl Session {
             team: Default::default(),
             project: None,
             prefs: Prefs::default(),
+            saved_prefs: project::SavedPrefs::default(),
             watcher: None,
             source_pending: None,
             symbols: Default::default(),
@@ -117,6 +126,8 @@ impl Session {
             error: String::new(),
             events: Vec::new(),
             pending_save: None,
+            retry_save: false,
+            reload_offered: false,
         }
     }
 
@@ -150,10 +161,16 @@ impl Session {
             return;
         };
         let Some(p) = &self.project else { return };
+        if let Some(problem) = self.drill_changes.problem() {
+            self.workspace = json!({"problem": crate::code_facts::plain(problem)});
+            self.workspace_key.clear();
+            return;
+        }
         let latest = self.drill_changes.latest();
         let pulled = self.repos.pulled_into(&p.repo);
         let key = format!(
-            "{}|{:p}|{:p}|{:?}|{:?}",
+            "{:?}|{}|{:p}|{:p}|{:?}|{:?}",
+            p.repo,
             p.revision,
             std::sync::Arc::as_ptr(&index),
             std::sync::Arc::as_ptr(&latest),
@@ -258,12 +275,14 @@ impl Session {
                 .project
                 .as_ref()
                 .is_some_and(|p| done.target.canonicalize().as_ref().ok() != Some(&p.path));
-        let redraw_key = match &done.destination {
-            Destination::PickedEmpty(key) | Destination::RedrawOpen { key, .. } => {
-                Some(key.as_path())
+        let redraw = match &done.destination {
+            Destination::PickedEmpty { key, revision }
+            | Destination::RedrawOpen { key, revision, .. } => {
+                Some((key.as_path(), revision.as_str()))
             }
             Destination::New => None,
         };
+        let redraw_key = redraw.map(|(key, _)| key);
         let mut view = crate::creating::finished(asked, &done, "failed");
         let (map, index) = match done.made {
             Ok(result) => result,
@@ -273,10 +292,10 @@ impl Session {
                 if !empty || redraw_key.is_some() {
                     view["retry"] = (!empty).into();
                     if empty
-                        && matches!(done.destination, Destination::PickedEmpty(_))
+                        && matches!(done.destination, Destination::PickedEmpty { .. })
                         && !elsewhere
                     {
-                        match self.open_project(&done.target, Some(&done.ws.repo)) {
+                        match self.open_project(&done.target, Some(&done.ws.repo), false) {
                             Ok(()) => view["opened"] = true.into(),
                             Err(error) => view["problem"] = error.into(),
                         }
@@ -299,16 +318,17 @@ impl Session {
                 (map, None)
             }
         };
-        let saved = if redraw_key.is_some() {
-            project::maps::replace_empty(&done.target, &map)
-        } else {
-            project::maps::save(&done.ws, &done.target, &map)
-        };
         let has_steps = map["stages"]
             .as_array()
             .into_iter()
             .flatten()
             .any(|stage| stage["nodes"].as_array().is_some_and(|n| !n.is_empty()));
+        let summary = crate::creating::summary(&map);
+        let saved = if let Some((_, revision)) = redraw {
+            project::maps::replace_empty(&done.target, revision, map)
+        } else {
+            project::maps::save(&done.ws, &done.target, &map)
+        };
         if let Err(e) = saved {
             view["problem"] = e.into();
             self.creating.view = view;
@@ -317,7 +337,7 @@ impl Session {
         if elsewhere {
             self.keep_aside(&done.target, &done.ws.repo, index, redraw_key);
         } else {
-            if let Err(e) = self.open_project(&done.target, Some(&done.ws.repo)) {
+            if let Err(e) = self.open_project(&done.target, Some(&done.ws.repo), false) {
                 view["problem"] = e.into();
                 self.creating.view = view;
                 return;
@@ -333,7 +353,7 @@ impl Session {
         if has_steps {
             view["state"] = "done".into();
             view["seconds"] = ((done.seconds * 10.0).round() / 10.0).into();
-            view["summary"] = crate::creating::summary(&map);
+            view["summary"] = summary;
         } else {
             view["state"] = "empty".into();
         }
@@ -361,8 +381,8 @@ impl Session {
             self.facts.keep(&p.binding(), index);
         }
         if let Some(key) = redraw_key
-            && let Err(e) = project::update_settings(&settings_path(), |all| {
-                if let Some(prefs) = all.get_mut(key) {
+            && let Err(e) = project::update_settings(&settings_path(), key, |row| {
+                if let Some(prefs) = row {
                     remove_draft_todo(prefs);
                 }
                 Ok(())
@@ -372,34 +392,62 @@ impl Session {
         }
     }
 
-    pub fn open_project(&mut self, map: &Path, repo: Option<&Path>) -> Result<(), String> {
+    pub fn open_project(
+        &mut self,
+        map: &Path,
+        repo: Option<&Path>,
+        explicit: bool,
+    ) -> Result<(), String> {
         let project = Project::open_bound(map, repo)?;
-        self.use_project(project, map);
-        Ok(())
+        self.use_project(project, map, explicit)
     }
 
-    pub(crate) fn use_project(&mut self, project: Project, map: &Path) {
-        self.flush_prefs();
-        let prefs = match load_settings(&settings_path()) {
-            Ok(mut all) => match all.remove(&project.key) {
+    pub(crate) fn use_project(
+        &mut self,
+        project: Project,
+        map: &Path,
+        explicit: bool,
+    ) -> Result<(), String> {
+        // Retry even after an earlier explicit save failed. Only a repeat
+        // request to reopen the same map can resolve a merge conflict by
+        // loading the disk copy. A storage error always blocks the switch.
+        let reload = explicit
+            && self.reload_offered
+            && self.project.as_ref().is_some_and(|p| p.key == project.key);
+        if let Err(e) = self.try_flush_prefs() {
+            let conflict = e
+                .get_ref()
+                .is_some_and(|cause| cause.is::<project::PrefsConflict>());
+            self.reload_offered = explicit && conflict;
+            if !reload || !conflict {
+                return Err(save_error(e));
+            }
+        }
+        let prefs = match project::load_project(&settings_path(), &project.key) {
+            Ok(row) => match row {
                 Some(prefs) => prefs,
                 None => project::legacy::load(&project, map).unwrap_or_else(|e| {
                     self.error = say("hsession-older-project-preferences-couldn", &[("e", &e)]);
                     Prefs::default()
                 }),
             },
+            Err(e) if self.retry_save => return Err(save_error(e)),
             // The file is left alone, so a later save also fails instead of replacing it.
             Err(e) => {
                 self.error = say("hsession-project-preferences-couldn-t", &[("e", &e)]);
                 Prefs::default()
             }
         };
+        self.retry_save = false;
+        self.reload_offered = false;
         self.watcher = None;
         self.source_pending = None;
         self.tasks = task_view::list(&project.path, &project.repo);
         self.opened = None;
         self.comparisons = Default::default();
-        checks::discard_trial(self);
+        // An explicit reopen (including the same path) abandons the old
+        // preparation and any capability result produced for that window.
+        self.checks = Default::default();
         self.review = None;
         self.merge = None;
         self.revert = None;
@@ -419,31 +467,142 @@ impl Session {
         if let Err(e) = self.team.open(&project.repo, &settings_path(), &self.wake) {
             self.error = e;
         }
-        self.project = Some(project);
         self.prefs = prefs;
-        self.repo_status.reset();
-        if self.prefs.chat.model.is_empty() {
-            let provider = match self.prefs.chat.provider.as_str() {
-                "" => "codex".to_owned(),
-                other => other.to_owned(),
-            };
-            self.prefs.chat.select_provider(&provider);
+        self.prefs.ensure_model();
+        self.saved_prefs = self.prefs.snapshot();
+        if self.prefs.follow_targets(&project.doc) {
+            self.saved_prefs.map_changed = true;
+            self.persist();
         }
+        self.project = Some(project);
+        self.repo_status.reset();
+        chat::refresh_context(self);
+        Ok(())
+    }
+
+    pub(crate) fn replace_map(&mut self, next: Project) {
+        if let Some(old) = &self.project {
+            // The save timer may span several map replacements. Follow
+            // all of them locally without advancing the saved baseline.
+            self.saved_prefs.map_changed = true;
+            self.prefs.remember_targets(&old.doc);
+            if self.prefs.follow_targets(&next.doc)
+                || self.prefs.step_bindings != self.saved_prefs.state.step_bindings
+            {
+                self.persist();
+            }
+        }
+        self.project = Some(next);
         chat::refresh_context(self);
     }
 
     pub fn persist(&mut self) {
+        self.reload_offered = false;
         self.pending_save = Some(Instant::now() + Duration::from_millis(300));
     }
-    pub fn flush_prefs(&mut self) {
-        if self.pending_save.take().is_none() {
-            return;
+    fn try_flush_prefs(&mut self) -> std::io::Result<()> {
+        if self.pending_save.take().is_none() && !self.retry_save {
+            return Ok(());
         }
-        if let Some(p) = &self.project
-            && let Err(e) = save_settings(&settings_path(), &p.key, &self.prefs)
+        // Consume the deadline, never the unsaved edits. A failed save
+        // is retried by the next action without waking the timer in a loop.
+        self.retry_save = true;
+        if let Some(p) = &self.project {
+            self.prefs.remember_targets(&p.doc);
+            if let Some(todos) = project::save_changes(
+                &settings_path(),
+                &p.key,
+                &self.saved_prefs,
+                &self.prefs,
+                &p.doc,
+            )? {
+                self.prefs.adopt_todos(todos, &p.doc);
+            }
+            self.saved_prefs = self.prefs.snapshot();
+        }
+        self.retry_save = false;
+        self.reload_offered = false;
+        Ok(())
+    }
+
+    pub(crate) fn save_preferences(&mut self) -> Result<(), String> {
+        self.try_flush_prefs().map_err(save_error)
+    }
+
+    /// A stale window must never dispatch an old selection after another
+    /// window edited or removed it. Unchecked rows and unrelated drafts do
+    /// not invalidate what the person saw.
+    pub(crate) fn confirm_orders(&mut self, expected: Option<&str>) -> Result<(), String> {
+        if let Some(revision) = expected
+            && self
+                .project
+                .as_ref()
+                .is_none_or(|p| crate::view::order_revision(p, &self.prefs.todos) != revision)
         {
-            self.error = say("hsession-project-preferences-couldn-t-2", &[("e", &e)]);
+            return Err(say("hsession-orders-changed", &[]));
         }
+        let shown: Vec<_> = self
+            .prefs
+            .todos
+            .iter()
+            .filter(|t| t.checked)
+            .cloned()
+            .collect();
+        self.save_preferences()?;
+        let p = self
+            .project
+            .as_ref()
+            .ok_or_else(|| say("panels-open-map-first", &[]))?;
+        let mut current = project::load_project(&settings_path(), &p.key)
+            .map_err(save_error)?
+            .unwrap_or_default();
+        current.follow_targets(&p.doc);
+        current.remember_targets(&p.doc);
+        self.prefs.remember_targets(&p.doc);
+        let same = current.todos.iter().filter(|t| t.checked).eq(&shown)
+            && shown
+                .iter()
+                .flat_map(Todo::pending_targets)
+                .all(|id| current.step_bindings.get(id) == self.prefs.step_bindings.get(id));
+        if !same {
+            let latest = current.saved_todos(&self.prefs).map_err(save_error)?;
+            self.prefs.adopt_todos(latest, &p.doc);
+            self.saved_prefs = self.prefs.snapshot();
+            self.review = None;
+            self.checks = Default::default();
+            return Err(say("hsession-orders-changed", &[]));
+        }
+        p.check_orders(&self.prefs)
+    }
+
+    pub(crate) fn confirm_review_selection(&mut self) -> Result<(), String> {
+        if self
+            .review
+            .as_ref()
+            .is_some_and(dispatch::Review::uses_orders)
+        {
+            self.confirm_orders(None)?;
+            if self
+                .review
+                .as_ref()
+                .is_some_and(|r| !r.matches_orders(&self.prefs))
+            {
+                self.review = None;
+                self.checks = Default::default();
+                return Err(say("hsession-orders-changed", &[]));
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_prefs(&mut self) {
+        if let Err(e) = self.save_preferences() {
+            self.error = e;
+        }
+    }
+
+    pub(crate) fn roles_saved(&mut self) {
+        self.saved_prefs.state.roles.clone_from(&self.prefs.roles);
     }
 
     pub fn refresh_tasks(&mut self) {
@@ -523,6 +682,7 @@ impl Session {
                     .iter()
                     .any(|todo| todo.map.is_none() && todo.includes(id))
             {
+                self.prefs.begin_selection(id);
                 self.prefs.todos.push(Todo {
                     step: id.clone(),
                     checked: true,
@@ -534,7 +694,7 @@ impl Session {
     }
 
     pub fn add_map_todo(&mut self, kind: MapKind) -> Result<(), String> {
-        self.flush_prefs();
+        self.try_flush_prefs().map_err(save_error)?;
         let p = self
             .project
             .as_mut()
@@ -557,16 +717,16 @@ impl Session {
         }
         let todo = p.map_todo(kind);
         let mut saved_todos = None;
-        let result = project::update_settings(&settings_path(), |all| {
-            let prefs = all
-                .entry(p.key.clone())
-                .or_insert_with(|| self.prefs.clone());
+        let result = project::update_settings(&settings_path(), &p.key, |row| {
+            let prefs = row.get_or_insert_with(|| self.prefs.clone());
+            prefs.follow_targets(&p.doc);
+            prefs.remember_targets(&p.doc);
             if prefs
                 .todos
                 .iter()
                 .any(|t| t.map.as_ref().is_some_and(|m| m.kind == kind))
             {
-                saved_todos = Some(prefs.todos.clone());
+                saved_todos = Some(prefs.saved_todos(&self.prefs)?);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     kind.duplicate(),
@@ -575,11 +735,17 @@ impl Session {
             let todo =
                 todo.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             prefs.todos.push(todo);
-            saved_todos = Some(prefs.todos.clone());
+            saved_todos = Some(prefs.saved_todos(&self.prefs)?);
             Ok(())
         });
-        if let Some(todos) = saved_todos {
-            self.prefs.todos = todos;
+        if let Some(todos) = saved_todos
+            && (result.is_ok()
+                || result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists))
+        {
+            self.prefs.adopt_todos(todos, &p.doc);
+            self.saved_prefs = self.prefs.snapshot();
         }
         result.map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => kind.duplicate(),
@@ -602,6 +768,8 @@ impl Session {
                 return Err(say("hsession-what-you-selected-no", &[]));
             }
             added.push(Todo {
+                order_id: (item.approval.is_none() || item.difference.is_none())
+                    .then(Todo::new_order_id),
                 step: item
                     .ids
                     .first()
@@ -613,6 +781,9 @@ impl Session {
                 ..Todo::default()
             });
         }
+        for id in added.iter().flat_map(Todo::pending_targets) {
+            self.prefs.begin_selection(id);
+        }
         self.prefs.todos.extend(added);
         self.persist();
         Ok(())
@@ -620,6 +791,10 @@ impl Session {
 
     /// Runs after a second capability check of the exact review the user confirmed.
     pub fn freeze_confirmed(&mut self) {
+        if let Err(e) = self.confirm_review_selection() {
+            self.error = e;
+            return;
+        }
         let (Some(p), Some(r)) = (&self.project, &self.review) else {
             return;
         };
@@ -688,9 +863,15 @@ impl Session {
         self.repos.poll();
         self.orders.poll();
         self.previews.poll();
-        self.orders.check_sources();
+        self.orders.check_sources(&self.wake);
         self.see_changes();
-        self.updates.poll(self.project.as_ref());
+        // Unrelated checkout activity (e.g. creating the temporary file
+        // immediately before a rename) must not reopen a writer's proposal.
+        let changed = self
+            .watcher
+            .as_ref()
+            .is_none_or(map_watch::Watcher::proposal_changed);
+        self.updates.poll_if_needed(self.project.as_ref(), changed);
         if let Some(p) = &self.project {
             self.updates.settle(p);
         }
@@ -739,6 +920,47 @@ fn remove_draft_todo(prefs: &mut Prefs) -> bool {
 fn nothing_to_draw(error: &str) -> bool {
     archmap_infra::first_map::is_nothing_to_draw(error)
         || error.split(':').next() == Some("ENGINE_UNAVAILABLE")
+}
+
+#[cfg(test)]
+#[test]
+fn two_reloads_before_one_save_keep_the_intermediate_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("map.json");
+    let settings = tmp.path().join("settings.json");
+    let revision = |id: &str, sites: &[&str]| {
+        let raw = json!({"project":"orders","stages":[{"id":"A","nodes":[
+            {"id":id, "title":"pay", "code":sites}
+        ]}]});
+        std::fs::write(&path, raw.to_string()).unwrap();
+        Project::open(&path).unwrap()
+    };
+    let mut s = Session::new(Wake::channel().2);
+    let original = revision("A1", &["old.py"]);
+    s.prefs.ensure_model();
+    s.prefs.todos.push(Todo {
+        step: "A1".into(),
+        note: "keep this".into(),
+        ..Todo::default()
+    });
+    s.prefs.chat.steps.push("A1".into());
+    s.prefs.remember_targets(&original.doc);
+    project::save_settings(&settings, &original.key, &s.prefs).unwrap();
+    s.project = Some(original);
+    s.saved_prefs = s.prefs.snapshot();
+    // The second revision retires the only location the disk copy knew.
+    s.replace_map(revision("A1", &["old.py", "new.py"]));
+    s.replace_map(revision("A2", &["new.py"]));
+    assert!(s.pending_save.is_some());
+    assert_eq!(s.prefs.todos[0].step, "A2");
+    assert_eq!(s.prefs.chat.steps, ["A2"]);
+    let p = s.project.as_ref().unwrap();
+    project::save_changes(&settings, &p.key, &s.saved_prefs, &s.prefs, &p.doc).unwrap();
+    let mut reopened = project::load_project(&settings, &p.key).unwrap().unwrap();
+    reopened.follow_targets(&p.doc);
+    assert_eq!(reopened.todos, s.prefs.todos);
+    assert_eq!(reopened.chat.steps, s.prefs.chat.steps);
+    assert_eq!(reopened.step_bindings, s.prefs.step_bindings);
 }
 
 #[cfg(test)]

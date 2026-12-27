@@ -348,7 +348,7 @@ import Foundation
     // MARK: Handing work over
 
     /// Hands an order to the team, after the person has seen who would work on it and what it costs.
-    static func send(_ order: String) async {
+    static func send(_ order: String, revision: String?) async {
         let repo = app.project?.repo
         guard let config = await app.call("teamConfig")?["config"] else { return }
         if config.isNull { return app.message(Team.say("team-config-invalid"), problem: true) }
@@ -364,7 +364,7 @@ import Foundation
             let latest = await app.call("teamConfig")?["config"]
         else { return }
         if repo != app.project?.repo || latest != config { return app.message(Team.say("send-changed"), problem: true) }
-        if await app.ask("teamRunTodos", ["order": .string(order), "expectedConfig": config]) {
+        if await app.ask("teamRunTodos", ["order": .string(order), "expectedConfig": config, "revision": JSON(revision)]) {
             app.turn(to: "team")
             app.pages.team.showRuns()
         }

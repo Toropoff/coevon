@@ -276,7 +276,7 @@
         {
           "id": "G1",
           "title": "读代码",
-          "what": "按文件缓存符号并维护索引。普通源码文件夹可在没有 Git 时读取，Git 工作区按仓库边界和忽略规则取文件。C 解析器按条件编译分支核对函数边界。整表与分批查询采用相同的类型筛选。索引器崩溃时在私有副本中定位并跳过出错文件。Rust 模块声明、类型和定义可核实时补齐直接调用，记录调用行。跨语言同名或与 Rust 调用语法冲突的候选仅供复查，不据此扩展影响范围。",
+          "what": "按文件缓存符号并维护索引。普通源码文件夹可在没有 Git 时读取，Git 工作区按仓库边界和忽略规则取文件。C 解析器按条件编译分支核对函数边界。整表与分批查询采用相同的类型筛选。Windows 创建读取器时就把它放进独立的作业对象，父进程退出时一并清理。索引器崩溃时在私有副本中定位并跳过出错文件。Rust 模块声明、类型和定义可核实时补齐直接调用，记录调用行。跨语言同名或与 Rust 调用语法冲突的候选仅供复查，不据此扩展影响范围。",
           "code": [
             "crates/archmap-host/src/code_facts.rs",
             "crates/archmap-infra/src/facts.rs",
@@ -286,7 +286,11 @@
             "crates/archmap-infra/src/facts/relations.rs",
             "crates/archmap-infra/src/evidence.rs",
             "crates/archmap-infra/src/facts/rust_calls.rs",
-            "crates/archmap-infra/src/anchors/bind.rs"
+            "crates/archmap-infra/src/anchors/bind.rs",
+            "crates/archmap-infra/src/facts/windows_reader.rs",
+            "crates/archmap-infra/src/facts/engine_tree_tests.rs",
+            "crates/archmap-infra/src/facts/entity_tests.rs",
+            "tests/ipv4_replay.py"
           ],
           "anchors": [
             {
@@ -333,6 +337,26 @@
               "id": "a9",
               "kind": "file",
               "file": "crates/archmap-infra/src/anchors/bind.rs"
+            },
+            {
+              "id": "a10",
+              "kind": "file",
+              "file": "crates/archmap-infra/src/facts/windows_reader.rs"
+            },
+            {
+              "id": "a11",
+              "kind": "file",
+              "file": "crates/archmap-infra/src/facts/engine_tree_tests.rs"
+            },
+            {
+              "id": "a12",
+              "kind": "file",
+              "file": "crates/archmap-infra/src/facts/entity_tests.rs"
+            },
+            {
+              "id": "a13",
+              "kind": "file",
+              "file": "tests/ipv4_replay.py"
             }
           ]
         },
@@ -552,7 +576,7 @@
         {
           "id": "G7",
           "title": "从现象定位和检查变更",
-          "what": "从调用栈、接口、按钮文案或所选步骤查找链路。三个系统都能用 coevon trace 在地图网页上打开结果，用 coevon report 生成改动的验收单。把近期变更、可能漏改的文件、共享读写和结构风险标到全图，虚线表示需要核对的关系。",
+          "what": "从调用栈、接口、按钮文案或所选步骤查找链路。三个系统都能用 coevon trace 在地图网页上打开结果，用 coevon report 生成改动的验收单。把近期变更、可能漏改的文件、共享读写和结构风险标到全图，虚线表示需要核对的关系。 暂存内容与工作区不同时，验收单单列这些文件，提示提交前检查暂存版本。",
           "code": [
             "crates/archmap-infra/src/guide/signals/mod.rs",
             "crates/archmap-infra/src/guide/signals/scan.rs",
@@ -866,10 +890,14 @@
         {
           "id": "J1",
           "title": "合成带范围的单子",
-          "what": "待办清单合成一张单子交给任何 Agent，写明【范围】：只改列出的文件；复制时记下范围。",
+          "what": "把勾选的待办合成一张变更单，列出允许修改的文件，复制时记下范围。手写变更单有独立编号，重排和刷新后仍能把备注保存到原单。步骤对应不明时保留内容，暂停交给 Agent。",
           "code": [
             "win/Model/MapData.cs",
-            "win/Views/TodoPage.cs"
+            "win/Views/TodoPage.cs",
+            "crates/archmap-host/src/project.rs",
+            "crates/archmap-host/src/view.rs",
+            "desktop/mac/Sources/Coevon/Pages/TodoPage.swift",
+            "desktop/gnome/src/pages/todo.rs"
           ],
           "anchors": [
             {
@@ -881,17 +909,39 @@
               "id": "a2",
               "kind": "file",
               "file": "win/Views/TodoPage.cs"
+            },
+            {
+              "id": "a3",
+              "kind": "file",
+              "file": "crates/archmap-host/src/project.rs"
+            },
+            {
+              "id": "a4",
+              "kind": "file",
+              "file": "crates/archmap-host/src/view.rs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "desktop/mac/Sources/Coevon/Pages/TodoPage.swift"
+            },
+            {
+              "id": "a6",
+              "kind": "file",
+              "file": "desktop/gnome/src/pages/todo.rs"
             }
           ]
         },
         {
           "id": "J2",
           "title": "看着工作区",
-          "what": "文件夹一有变化，系统就通知（最多三秒看一次 Git，没变化时不问）；谁改的都算：还没提交的改动和新文件。",
+          "what": "按文件统计工作区和暂存区尚未提交的改动。工作区已恢复原文的暂存改动仍计入文件清单，避免把只存在于暂存区的行标到当前代码上。首次提交前也检查暂存内容。子模块即使配置为忽略，仍检查其提交和工作区改动。",
           "code": [
             "crates/archmap-host/src/drill/watch.rs",
             "crates/archmap-infra/src/tree_watch.rs",
-            "crates/archmap-infra/src/changes.rs"
+            "crates/archmap-infra/src/changes.rs",
+            "crates/archmap-host/src/repo_status.rs",
+            "crates/archmap-infra/src/git.rs"
           ],
           "anchors": [
             {
@@ -908,6 +958,16 @@
               "id": "a3",
               "kind": "file",
               "file": "crates/archmap-infra/src/changes.rs"
+            },
+            {
+              "id": "a4",
+              "kind": "file",
+              "file": "crates/archmap-host/src/repo_status.rs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "crates/archmap-infra/src/git.rs"
             }
           ]
         },
@@ -1001,7 +1061,7 @@
         {
           "id": "J6",
           "title": "给 AI 工具配置项目指引和编辑范围",
-          "what": "init --agents 只给本项目接入短指令，按需启用精简 MCP。用户确认后，按选中的功能限制 Codex 补丁和 Claude Code 直接编辑，越界拒绝整次编辑。--commits 在提交前再查一遍，终端改的越界文件也进不了提交。--report 在工具收工时自动出验收单。",
+          "what": "init --agents 只给本项目接入短指令，按需启用精简 MCP。用户确认后，按选中的功能限制 Codex 补丁和 Claude Code 直接编辑，越界拒绝整次编辑。blocked 根据地图和核对过的代码关联列出拦截记录，用户可以逐个放行。--commits 在提交前再查一遍。--report 在工具收工时自动出验收单，只有拦截记录时也会提醒。",
           "code": [
             "crates/archmap-cli/src/setup/mod.rs",
             "crates/archmap-cli/src/setup/plan.rs",
@@ -1014,7 +1074,11 @@
             "win/Views/GuideView.Editors.cs",
             "packaging/windows/feature-map-smoke.ps1",
             "crates/archmap-cli/src/finish.rs",
-            "crates/archmap-cli/src/commits.rs"
+            "crates/archmap-cli/src/commits.rs",
+            "crates/archmap-cli/src/blocked.rs",
+            "win/Views/ChangesPage.Blocked.cs",
+            "desktop/mac/Sources/Coevon/Pages/Blocked.swift",
+            "desktop/gnome/src/pages/blocked.rs"
           ],
           "anchors": [
             {
@@ -1076,6 +1140,26 @@
               "id": "a12",
               "kind": "file",
               "file": "crates/archmap-cli/src/commits.rs"
+            },
+            {
+              "id": "a13",
+              "kind": "file",
+              "file": "crates/archmap-cli/src/blocked.rs"
+            },
+            {
+              "id": "a14",
+              "kind": "file",
+              "file": "win/Views/ChangesPage.Blocked.cs"
+            },
+            {
+              "id": "a15",
+              "kind": "file",
+              "file": "desktop/mac/Sources/Coevon/Pages/Blocked.swift"
+            },
+            {
+              "id": "a16",
+              "kind": "file",
+              "file": "desktop/gnome/src/pages/blocked.rs"
             }
           ]
         }
@@ -1105,7 +1189,7 @@
         {
           "id": "I2",
           "title": "一条条审",
-          "what": "地图上方显示有几处改动，逐条接受或不要，整份不过核对就整份不收。",
+          "what": "地图上方列出提案，逐条接受或放弃。提案暂时被占用时保留之前的决定，接受和删除前重新核对磁盘内容。即使大小和修改时间不变，也定期复核仓库外的提案。",
           "code": [
             "crates/archmap-host/src/map_updates.rs",
             "crates/archmap-host/src/map_watch.rs",
@@ -1139,11 +1223,13 @@
         {
           "id": "C1",
           "title": "在右栏提问",
-          "what": "右栏可以问答或写技术计划，支持 Codex、Gemini 和受 Proxy Guard 保护的 Claude Code。会带上所选步骤、文件和最近对话，并说明发送内容。回复只读，逐段显示，分别标明请求型号和服务端报告的实际型号。Markdown 使用原生控件显示，不加载远程图片，打开网页链接前要确认。未发送的草稿会保留。",
+          "what": "右栏可以问答或写技术计划，支持 Codex、Gemini 和受 Proxy Guard 保护的 Claude Code。会带上所选步骤、文件和最近对话，并说明发送内容。回复只读，逐段显示，分别标明请求型号和服务端报告的实际型号。Markdown 使用原生控件显示，不加载远程图片，打开网页链接前要确认。按项目保存未发送的草稿。切换项目时先确认保存，其他项目迟到的回复不能改动当前草稿。",
           "code": [
             "win/Views/ChatPane.cs",
             "win/Ui/Markdown.cs",
-            "crates/archmap-host/src/chat.rs"
+            "crates/archmap-host/src/chat.rs",
+            "desktop/gnome/src/pages/chat/mod.rs",
+            "desktop/mac/Sources/Coevon/Pages/ChatPane.swift"
           ],
           "anchors": [
             {
@@ -1160,6 +1246,16 @@
               "id": "a3",
               "kind": "file",
               "file": "crates/archmap-host/src/chat.rs"
+            },
+            {
+              "id": "a4",
+              "kind": "file",
+              "file": "desktop/gnome/src/pages/chat/mod.rs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "desktop/mac/Sources/Coevon/Pages/ChatPane.swift"
             }
           ]
         }
@@ -1631,7 +1727,7 @@
         {
           "id": "F4",
           "title": "窗口连接任务宿主",
-          "what": "窗口启动 coevon-host，双方通过标准输入输出逐行交换 JSON。待办、终审、任务、合入、对话和归类的规则与保存都由宿主负责，窗口只显示状态、转达操作。宿主只在内容变化时发送状态。任务操作带任务和轮次，其他重要确认带内容摘要、快照或差异标记，内容变化后会拒绝旧的确认。窗口关闭或崩溃时，宿主先停止正在运行的工作再退出。宿主断开时，窗口会说明并提供重新连接；某一页出错时，窗口会记录并提示，不会退出。",
+          "what": "窗口和 coevon-host 通过标准输入输出逐行交换 JSON。宿主按地图和检出目录区分项目，只解析要编辑的记录，保留其他项目的原文。合并待办和对话时，核对任务、轮次和确认内容。窗口切换项目时先等宿主确认，关闭前核对未写入的编辑。遇到冲突可以取消操作并保留本地内容。宿主断开时窗口提供重新连接，退出时宿主停止正在运行的工作。",
           "code": [
             "win/Model/HostClient.cs",
             "win/Model/HostTypes.cs",
@@ -1641,7 +1737,11 @@
             "crates/archmap-host/src/wake.rs",
             "crates/archmap-host/src/session.rs",
             "crates/archmap-host/src/calls.rs",
-            "crates/archmap-host/src/view.rs"
+            "crates/archmap-host/src/view.rs",
+            "crates/archmap-host/src/project.rs",
+            "crates/archmap-host/src/project/settings.rs",
+            "tests/window_state/HostTransport.cs",
+            "crates/archmap-host/tests/protocol.rs"
           ],
           "anchors": [
             {
@@ -1688,6 +1788,26 @@
               "id": "a9",
               "kind": "file",
               "file": "crates/archmap-host/src/view.rs"
+            },
+            {
+              "id": "a10",
+              "kind": "file",
+              "file": "crates/archmap-host/src/project.rs"
+            },
+            {
+              "id": "a11",
+              "kind": "file",
+              "file": "crates/archmap-host/src/project/settings.rs"
+            },
+            {
+              "id": "a12",
+              "kind": "file",
+              "file": "tests/window_state/HostTransport.cs"
+            },
+            {
+              "id": "a13",
+              "kind": "file",
+              "file": "crates/archmap-host/tests/protocol.rs"
             }
           ],
           "settings": [
@@ -1774,7 +1894,7 @@
         {
           "id": "A1",
           "title": "确认改动与分工",
-          "what": "待办清单是唯一的派工入口，只有勾选的条目会进入派工。终审单逐项列出角色、步骤、允许文件、实施与验收方式、模型、必需测试、先后顺序和发送内容，可以当场调整。项目的默认角色与模型单独保存；其他窗口先保存时会拒绝覆盖。选择不能实施的 Agent，或者让同一个模型自己验收，会立即说明并阻止。",
+          "what": "待办清单是唯一的派工入口，只有勾选的条目会进入派工。终审单逐项列出角色、步骤、允许文件、实施与验收方式、模型、必需测试、先后顺序和发送内容，可以当场调整。项目单独保存默认角色和模型，其他窗口先保存时会拒绝覆盖。待办或分工变化后须重新核对终审单。选择不能实施的 Agent，或者让同一个模型自己验收，会立即说明并阻止。",
           "code": [
             "win/Views/TodoPage.cs",
             "win/Views/ReviewView.cs",
@@ -2634,12 +2754,13 @@
         {
           "id": "L3",
           "title": "系统图和跨仓库影响",
-          "what": "从各仓库的 HTTP 路由和消息话题找出谁调谁，把组里各仓库的地图拼成一张系统图，每个仓库走自己的主路；影响范围沿仓库之间的连接继续走（命令行和 MCP 的 impact）。",
+          "what": "按 HTTP 路由和消息话题推断跨仓库连接。用语法树确认脚本调用的完整参数，读取旧图时核对生成版本的识别结果。命令行和 MCP 的 impact 沿仓库之间的连接继续追踪。",
           "code": [
             "crates/archmap-infra/src/repo_group/links.rs",
             "crates/archmap-infra/src/repo_group/system.rs",
             "crates/archmap-core/src/graph.rs",
-            "crates/archmap-cli/src/across.rs"
+            "crates/archmap-cli/src/across.rs",
+            "crates/archmap-infra/src/repo_group/links/calls.rs"
           ],
           "anchors": [
             {
@@ -2661,6 +2782,11 @@
               "id": "a4",
               "kind": "file",
               "file": "crates/archmap-cli/src/across.rs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "crates/archmap-infra/src/repo_group/links/calls.rs"
             }
           ]
         },
@@ -2800,11 +2926,18 @@
         {
           "id": "N1",
           "title": "Windows 窗口",
-          "what": "WinUI 3 和 Win2D 写的窗口，C#。只显示状态、转达操作，规则都在宿主里。功能对照以它为准。",
+          "what": "WinUI 3 和 Win2D 实现的 Windows 窗口。按地图和检出目录记住页面、选中步骤、变更单草稿和测试命令，保存时合并其他窗口的独立编辑。最小化时关闭保留正常尺寸。预览只渲染本窗口内容。",
           "code": [
             "win/App.xaml.cs",
             "win/MainWindow.xaml.cs",
-            "win/MainWindow.Host.cs"
+            "win/MainWindow.Host.cs",
+            "win/Model/AppState.cs",
+            "win/Ui/Shot.cs",
+            "packaging/windows/window-state-smoke.ps1",
+            "packaging/windows/verify-preview.ps1",
+            "packaging/windows/fixture-window.ps1",
+            "tests/window_state/Program.cs",
+            "tests/window_state/WindowState.csproj"
           ],
           "anchors": [
             {
@@ -2821,18 +2954,55 @@
               "id": "a3",
               "kind": "file",
               "file": "win/MainWindow.Host.cs"
+            },
+            {
+              "id": "a4",
+              "kind": "file",
+              "file": "win/Model/AppState.cs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "win/Ui/Shot.cs"
+            },
+            {
+              "id": "a6",
+              "kind": "file",
+              "file": "packaging/windows/window-state-smoke.ps1"
+            },
+            {
+              "id": "a7",
+              "kind": "file",
+              "file": "packaging/windows/verify-preview.ps1"
+            },
+            {
+              "id": "a8",
+              "kind": "file",
+              "file": "packaging/windows/fixture-window.ps1"
+            },
+            {
+              "id": "a9",
+              "kind": "file",
+              "file": "tests/window_state/Program.cs"
+            },
+            {
+              "id": "a10",
+              "kind": "file",
+              "file": "tests/window_state/WindowState.csproj"
             }
           ]
         },
         {
           "id": "N2",
           "title": "macOS 窗口",
-          "what": "Swift 和 AppKit 写的窗口，按 Mac 的习惯放菜单栏、工具栏和表单弹窗。和宿主用同样的消息。",
+          "what": "Swift 和 AppKit 写的窗口，按 Mac 的习惯放菜单栏、工具栏和表单弹窗。和宿主用同样的消息。按地图和检出目录合并草稿和测试命令，遇到保存冲突时提示用户。",
           "code": [
             "desktop/mac/Sources/Coevon/Shell/App.swift",
             "desktop/mac/Sources/Coevon/Shell/Host.swift",
             "desktop/mac/Sources/Coevon/Shell/MenuBar.swift",
-            "desktop/mac/Sources/Coevon/Pages/Pages.swift"
+            "desktop/mac/Sources/Coevon/Pages/Pages.swift",
+            "desktop/mac/Sources/CoevonCore/Files.swift",
+            "desktop/mac/Tests/CoevonCoreTests/WindowStateTests.swift"
           ],
           "anchors": [
             {
@@ -2854,18 +3024,29 @@
               "id": "a4",
               "kind": "file",
               "file": "desktop/mac/Sources/Coevon/Pages/Pages.swift"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "desktop/mac/Sources/CoevonCore/Files.swift"
+            },
+            {
+              "id": "a6",
+              "kind": "file",
+              "file": "desktop/mac/Tests/CoevonCoreTests/WindowStateTests.swift"
             }
           ]
         },
         {
           "id": "N3",
           "title": "Linux 窗口",
-          "what": "GTK 4 和 libadwaita 写的窗口，Rust。用标题栏、自适应分栏和系统门户。和宿主用同样的消息。",
+          "what": "GTK 4 和 libadwaita 写的窗口，Rust。用标题栏、自适应分栏和系统门户。和宿主用同样的消息。按地图和检出目录合并草稿和测试命令，遇到保存冲突时提示用户。",
           "code": [
             "desktop/gnome/src/app.rs",
             "desktop/gnome/src/window.rs",
             "desktop/gnome/src/host.rs",
-            "desktop/gnome/src/pages/mod.rs"
+            "desktop/gnome/src/pages/mod.rs",
+            "desktop/core/src/model/state.rs"
           ],
           "anchors": [
             {
@@ -2887,6 +3068,11 @@
               "id": "a4",
               "kind": "file",
               "file": "desktop/gnome/src/pages/mod.rs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "desktop/core/src/model/state.rs"
             }
           ]
         },
@@ -2959,6 +3145,87 @@
               "id": "a5",
               "kind": "file",
               "file": ".github/workflows/mac-window.yml"
+            }
+          ]
+        },
+        {
+          "id": "N6",
+          "title": "安装、升级和回滚",
+          "what": "Windows 离线包校验发布清单和必需程序，安装器保留可用的上一版。切换失败时保持当前版本。升级演练核对启动器、快捷方式和窗口退出。Linux 与 macOS 的安装脚本检查归档、安装路径和可执行文件。",
+          "code": [
+            "crates/archmap-cli/src/windows_entry.rs",
+            "crates/archmap-install/src/main.rs",
+            "crates/archmap-install/src/package.rs",
+            "crates/archmap-install/tests/entry.rs",
+            "packaging/windows/build_release.py",
+            "packaging/windows/package.py",
+            "packaging/windows/rehearse.py",
+            "packaging/windows/rehearse_entries.py",
+            "packaging/windows/desktop-smoke.ps1",
+            "tests/test_windows_rehearsal.py",
+            "packaging/install/install.sh",
+            "packaging/install/test_install.sh"
+          ],
+          "anchors": [
+            {
+              "id": "a1",
+              "kind": "file",
+              "file": "crates/archmap-cli/src/windows_entry.rs"
+            },
+            {
+              "id": "a2",
+              "kind": "file",
+              "file": "crates/archmap-install/src/main.rs"
+            },
+            {
+              "id": "a3",
+              "kind": "file",
+              "file": "crates/archmap-install/src/package.rs"
+            },
+            {
+              "id": "a4",
+              "kind": "file",
+              "file": "crates/archmap-install/tests/entry.rs"
+            },
+            {
+              "id": "a5",
+              "kind": "file",
+              "file": "packaging/windows/build_release.py"
+            },
+            {
+              "id": "a6",
+              "kind": "file",
+              "file": "packaging/windows/package.py"
+            },
+            {
+              "id": "a7",
+              "kind": "file",
+              "file": "packaging/windows/rehearse.py"
+            },
+            {
+              "id": "a8",
+              "kind": "file",
+              "file": "packaging/windows/rehearse_entries.py"
+            },
+            {
+              "id": "a9",
+              "kind": "file",
+              "file": "packaging/windows/desktop-smoke.ps1"
+            },
+            {
+              "id": "a10",
+              "kind": "file",
+              "file": "tests/test_windows_rehearsal.py"
+            },
+            {
+              "id": "a11",
+              "kind": "file",
+              "file": "packaging/install/install.sh"
+            },
+            {
+              "id": "a12",
+              "kind": "file",
+              "file": "packaging/install/test_install.sh"
             }
           ]
         }
@@ -3171,6 +3438,11 @@
       "from": "N4",
       "to": "N3",
       "label": "Linux 的图和文字"
+    },
+    {
+      "from": "N6",
+      "to": "N1",
+      "label": "启动选定版本的 Windows 窗口"
     }
   ],
   "history": [

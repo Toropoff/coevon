@@ -39,7 +39,8 @@ public sealed partial class ChatPane : UserControl
     TextBlock? liveText, liveNow, liveClock;
     Action? refreshModel;
     ChatState? state;
-    string contextKey = "", saved = "";
+    string contextKey = "";
+    public bool PendingDraft { get; private set; }
     string? project;
     long startedAt;
     bool syncing, follow = true, jump, sending;
@@ -87,7 +88,13 @@ public sealed partial class ChatPane : UserControl
         input.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         ScrollViewer.SetVerticalScrollBarVisibility(input, ScrollBarVisibility.Auto);
         draftTimer = new(DispatcherQueue, TimeSpan.FromMilliseconds(500), SaveDraft);
-        input.TextChanged += (_, _) => { if (!syncing) draftTimer.Restart(); ShowSend(); };
+        input.TextChanging += (_, _) =>
+        {
+            if (syncing) return;
+            PendingDraft = true;
+            draftTimer.Restart();
+        };
+        input.TextChanged += (_, _) => ShowSend();
         input.LostFocus += (_, _) => SaveDraft();
         input.PreviewKeyDown += OnInputKey;
 
@@ -171,12 +178,13 @@ public sealed partial class ChatPane : UserControl
         {
             modeBar.SelectedItem = modeBar.Items[Math.Max(0, Array.IndexOf(Modes, c.Mode))];
             historyButton.IsChecked = c.History;
-            var opened = shell.Host.Get<ProjectState>("project")?.Map;
+            var opened = c.ProjectKey ?? shell.Host.Get<ProjectState>("project")?.Identity;
             var otherProject = opened != project;
             project = opened;
-            // The host's draft replaces the box only when the box holds nothing newer than what was saved.
-            if (otherProject || (c.Draft != saved && Lines(input.Text) == saved)) input.Text = c.Draft;
-            if (otherProject || Lines(input.Text) == c.Draft) saved = c.Draft;
+            // The host echoes the text even when the write to disk failed.
+            // Keep a local edit through that echo and a reconnect to the same project.
+            if (otherProject) PendingDraft = false;
+            if (!PendingDraft && Lines(input.Text) != c.Draft) input.Text = c.Draft;
             input.PlaceholderText = c.FeedbackTo != null ? Tr.T("chat-say-how-plan-should") : c.Mode switch
             {
                 "Ask" => Tr.T("chat-ask-about-project-answers"),
@@ -262,13 +270,26 @@ public sealed partial class ChatPane : UserControl
 
     public bool HasDraft => sending || input.Text.Length > 0;
 
-    public void SaveDraft()
+    public void SaveDraft() => _ = SaveNowAsync();
+
+    public async Task<bool> SaveNowAsync(bool flush = true)
     {
         draftTimer.Stop();
+        if (!PendingDraft) return true;
+        if (state == null || !shell.Host.Connected || sending) return false;
         var text = Lines(input.Text);
-        if (state == null || text == saved || !shell.Host.Connected || sending) return;
-        saved = text;
-        _ = shell.Ask("chatDraft", new { text });
+        var origin = project;
+        if (!await shell.Ask("chatDraft", new { text, projectKey = state.ProjectKey, flush })
+            || origin != project || Lines(input.Text) != text) return false;
+        if (flush) PendingDraft = false;
+        return true;
+    }
+
+    public void AcceptProject()
+    {
+        // A successful open also confirms the previous project's pending save.
+        PendingDraft = false;
+        Refresh();
     }
 
     void ShowSend()
@@ -290,6 +311,8 @@ public sealed partial class ChatPane : UserControl
         var text = Lines(input.Text);
         if (text.Trim().Length == 0) return;
         var mode = state.Mode;
+        var projectKey = state.ProjectKey;
+        var origin = project;
         sending = true;
         follow = true;
         draftTimer.Stop();
@@ -297,10 +320,11 @@ public sealed partial class ChatPane : UserControl
         try
         {
             // The list of what goes out follows the saved draft, so a file just written as @path is in it before anything is checked.
-            if (text != saved)
+            if (PendingDraft || text != state.Draft)
             {
-                if (!await shell.Ask("chatDraft", new { text })) return;
-                saved = text;
+                if (!await shell.Ask("chatDraft", new { text, projectKey, flush = true })
+                    || origin != project || Lines(input.Text) != text) return;
+                PendingDraft = false;
             }
             var context = shell.Host.Get<ChatState>("chat")?.Context;
             if (context?.Problem is { Length: > 0 }) return;
@@ -309,16 +333,19 @@ public sealed partial class ChatPane : UserControl
             if (secrets.Count > 0 && !await shell.Confirm(Tr.T("chat-attachment-looks-like-holds"),
                     Tr.T("chat-has-what-looks-like", ("join", string.Join(Tr.T("list-sep"), secrets))), Tr.T("chat-send-anyway")))
                 return;
-            var request = secrets.Count > 0 ? (object)new { mode, text, allowSecrets = true } : new { mode, text };
-            if (await shell.Ask("sendChat", request) && Lines(input.Text) == text)
+            if (origin != project || Lines(input.Text) != text) return;
+            if (await shell.Ask("sendChat", new { mode, text, projectKey, allowSecrets = secrets.Count > 0 })
+                && origin == project && Lines(input.Text) == text)
             {
-                saved = "";
-                input.Text = "";
+                syncing = true;
+                try { input.Text = ""; PendingDraft = false; }
+                finally { syncing = false; }
             }
         }
         finally
         {
             sending = false;
+            if (PendingDraft) draftTimer.Restart();
             ShowSend();
         }
     }

@@ -329,19 +329,17 @@ impl Review {
             l.set(host);
         }
     }
-    fn freeze(self: Rc<Self>) -> impl std::future::Future<Output = bool> {
-        async move {
-            if !self.save_limits().await {
-                return false;
+    async fn freeze(self: Rc<Self>) -> bool {
+        if !self.save_limits().await {
+            return false;
+        }
+        match now() {
+            Some(r) => {
+                app()
+                    .ask("freezeReview", json!({ "revision": r.revision }))
+                    .await
             }
-            match now() {
-                Some(r) => {
-                    app()
-                        .ask("freezeReview", json!({ "revision": r.revision }))
-                        .await
-                }
-                None => false,
-            }
+            None => false,
         }
     }
 }

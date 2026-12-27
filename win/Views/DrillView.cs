@@ -115,6 +115,8 @@ public sealed partial class DrillView : UserControl
             state.Visibility = Visibility.Collapsed;
             scroll.Visibility = legend.Visibility = Visibility.Visible;
             Render(layer);
+            if (Str(drill, "changesProblem") is { Length: > 0 } warning)
+                legend.Text = warning + "\n" + legend.Text;
             // A newer index may be on its way; what is shown stays until it is.
             if (status == "reading") Summary += Tr.T("drill-reading-code-again");
             return;

@@ -26,8 +26,16 @@ pub struct Trail {
     at: usize,
 }
 impl Trail {
-    pub fn step(&mut self, map: &str, repo: Option<&str>) {
-        if self.maps.get(self.at).is_some_and(|m| same_path(&m.0, map)) {
+    pub fn step(&mut self, map: &str, repo: Option<&str>, history: Option<usize>) {
+        // Only an accepted switch advances the cursor. The same external
+        // map can have different checkouts in the navigation history.
+        let pos = history.unwrap_or(self.at);
+        if self
+            .maps
+            .get(pos)
+            .is_some_and(|m| same_path(&m.0, map) && m.1.as_deref() == repo)
+        {
+            self.at = pos;
             return;
         }
         self.maps.truncate(self.at + 1);
@@ -37,12 +45,10 @@ impl Trail {
         }
         self.at = self.maps.len() - 1;
     }
-    fn walk(&mut self, by: isize) -> Option<(String, Option<String>)> {
+    fn walk(&self, by: isize) -> Option<(usize, String, Option<String>)> {
         let next = self.at.checked_add_signed(by)?;
-        let found = self.maps.get(next).cloned()?;
-        // Opening it finds itself here already, so the maps after it stay.
-        self.at = next;
-        Some(found)
+        let (map, repo) = self.maps.get(next)?.clone();
+        Some((next, map, repo))
     }
 }
 
@@ -215,9 +221,11 @@ pub fn open_nth(index: usize) -> bool {
 }
 pub fn walk(by: isize) -> bool {
     let a = app();
-    let next = a.trail.borrow_mut().walk(by);
-    next.map(|(map, repo)| go(async move { a.open_map(&map, repo.as_deref(), false).await }))
-        .is_some()
+    let next = a.trail.borrow().walk(by);
+    next.map(|(at, map, repo)| {
+        go(async move { a.open_target(&map, repo.as_deref(), false, Some(at)).await })
+    })
+    .is_some()
 }
 
 // ---------------------------------------------------------------- the group's own panel
@@ -302,10 +310,9 @@ pub fn show() {
             if let Some(path) = a
                 .pick_file(&tr!("group-save"), &["json"], Some(&name))
                 .await
+                && a.ask("exportGroup", json!({ "path": path })).await
             {
-                if a.ask("exportGroup", json!({ "path": path })).await {
-                    a.message(&tr!("group-saved"), false);
-                }
+                a.message(&tr!("group-saved"), false);
             }
         })
     });
@@ -425,10 +432,10 @@ fn repo_row(r: RepoItem) -> gtk::Box {
     }
     let own = r.clone();
     let opens = kit::ghost("", &tr!("group-open"), move || {
-        if own.here {
-            if let Some(d) = app().window.visible_dialog() {
-                d.force_close();
-            }
+        if own.here
+            && let Some(d) = app().window.visible_dialog()
+        {
+            d.force_close();
         }
         open(&own)
     });
@@ -588,9 +595,22 @@ impl App {
             })
             .collect::<Vec<_>>()
             .join(&tr!("assembly-warning-sep"));
-        let before = here(|h| std::mem::replace(&mut h.sources_said, said.clone()));
-        if said != before && !said.is_empty() {
-            self.message(&tr!("assembly-source-changed", said = said), true);
+        let mut warning = if said.is_empty() {
+            String::new()
+        } else {
+            tr!("assembly-source-changed", said = said)
+        };
+        if made.state == "ready"
+            && let Some(problem) = made.problem.as_ref().filter(|p| !p.is_empty())
+        {
+            if !warning.is_empty() {
+                warning.push('\n');
+            }
+            warning.push_str(problem);
+        }
+        let before = here(|h| std::mem::replace(&mut h.sources_said, warning.clone()));
+        if warning != before && !warning.is_empty() {
+            self.message(&warning, true);
         }
         if made.state == "writing" || !here(|h| std::mem::take(&mut h.order_asked)) {
             return;
@@ -603,7 +623,7 @@ impl App {
                     go(async move {
                         own.quietly(
                             "orderScope",
-                            json!({ "files": made.files, "label": tr!("assembly-order-label") }),
+                            json!({ "files": made.files, "revision": made.revision, "label": tr!("assembly-order-label") }),
                         )
                         .await
                     });
@@ -659,11 +679,7 @@ fn found_row(
             if let Some(d) = dialog.upgrade() {
                 d.force_close();
             }
-            open_at(
-                map.clone(),
-                repo_path.clone(),
-                Some(id.clone()).filter(|_| !stage),
-            );
+            open_at(map.clone(), repo_path.clone(), (!stage).then(|| id.clone()));
         }
     });
     b.set_child(Some(
@@ -851,7 +867,8 @@ async fn compare_steps(picked: Vec<Value>) {
             lines = count(e, "lines")
         )
     };
-    let said: [(&str, &dyn Fn(&Value) -> String); 7] = [
+    type DetailRow<'a> = (&'a str, &'a dyn Fn(&Value) -> String);
+    let said: [DetailRow<'_>; 7] = [
         ("compare-size", &size),
         ("compare-interfaces", &|e| dash(listed(e, "interfaces"))),
         ("compare-takes-from", &|e| dash(listed(e, "dependsOn"))),
@@ -1232,12 +1249,13 @@ pub fn read_tray() {
     });
 }
 pub fn undo_tray(undo: bool) {
+    let Some(map) = target() else { return };
     go(async move {
         let a = app();
         if let Some(r) = a
             .call(
                 if undo { "assemblyUndo" } else { "assemblyRedo" },
-                Value::Null,
+                json!({ "map": map }),
             )
             .await
         {

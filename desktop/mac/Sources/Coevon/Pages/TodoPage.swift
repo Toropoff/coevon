@@ -17,6 +17,15 @@ private extension TodoItem {
     private var isOnHistory = false
     private var shown = 40
     private var notes: [String: Area] = [:]
+    private struct Field: Hashable {
+        let key: String
+        let files: Bool
+    }
+    private var pending: [Field: String] = [:]
+    private var writing: Task<Bool, Never>?
+    private var syncingNote = false
+    var pendingEdits: Bool { !pending.isEmpty }
+    func discardEdits() { pending = [:] }
     private var isSending = false
 
     init() {
@@ -59,7 +68,11 @@ private extension TodoItem {
             }
         })
         for t in todos.items {
-            if let area = notes[t.key], !area.view.isTyping, area.text != t.note { area.text = t.note }
+            if let area = notes[t.key], !area.view.isTyping, area.text != t.note, pending[Field(key: t.noteKey ?? t.key, files: false)] == nil {
+                syncingNote = true
+                area.text = t.note
+                syncingNote = false
+            }
         }
         let hasTeam = app.hasTeam
         let made = version(todos.selected, todos.split, todos.unowned, todos.preparing, isStrict, hasTeam)
@@ -106,7 +119,7 @@ private extension TodoItem {
         if t.editable {
             let area = Area(t.note, placeholder: tr("todo-note-placeholder"), least: 36, most: 200)
             area.view.call(tr("todo-note-name", ["item": name]))
-            Forms.keep(area) { await app.ask("editTodo", ["key": key, "note": .string($0)]) }
+            watchEdit(area, key: t.noteKey ?? t.key)
             all.add(area)
             notes[t.key] = area
         } else {
@@ -120,7 +133,7 @@ private extension TodoItem {
                 let area = Area(files, placeholder: tr("todo-files-placeholder"), least: 72, most: 160)
                 area.view.monospace()
                 area.view.call(tr("todo-files-name", ["item": name]))
-                Forms.keep(area, onlyOnLeave: true) { await app.ask("todoFiles", ["key": key, "files": .string($0)]) }
+                app.pages.todo.watchEdit(area, key: t.key, files: true)
                 return area
             })
         }
@@ -130,6 +143,7 @@ private extension TodoItem {
         let b = Button().wear("flat").align(nil, .center).called(tr("todo-place", ["item": t.label])).tipped(tr("todo-place-tip"))
         b.child = Kit.mono(t.step).oneLine()
         b.whenClicked {
+            if let issue = t.targetProblem { return app.message(issue, problem: true) }
             guard let id = t.places.first(where: { app.data?.has($0) == true }) else { return app.message(tr("todo-not-on-map"), problem: true) }
             app.select(t.places, focus: id)
             app.reveal(id, on: "graph")
@@ -155,13 +169,50 @@ private extension TodoItem {
         }
         return wrap(all)
     }
-    private static func remove(_ t: TodoItem) async {
+    // The editable value outlives a card rebuild and its debounce timer.
+    private func watchEdit(_ area: Area, key: String, files: Bool = false) {
+        let field = Field(key: key, files: files)
+        if let text = pending[field] { area.text = text }
+        area.onChange { [weak self, weak area] in
+            guard let self, let area, !self.syncingNote else { return }
+            self.pending[field] = area.text
+        }
+        Forms.keep(area, onlyOnLeave: files) { _ in await app.pages.todo.saveEdits() }
+    }
+    func saveEdits() async -> Bool {
+        if let writing { return await writing.value }
+        if pending.isEmpty { return true }
+        let work = Task { [self] in
+            defer { writing = nil }
+            while !pending.isEmpty {
+                guard app.host.isConnected else { return false }
+                let batch = pending
+                for (field, text) in batch {
+                    let key = JSON.string(field.key)
+                    if field.files {
+                        guard await app.ask("todoFiles", ["key": key, "files": .string(text)]) else { return false }
+                    } else {
+                        guard await app.ask("editTodo", ["key": key, "note": .string(text)]) else { return false }
+                    }
+                }
+                guard await app.ask("savePreferences") else { return false }
+                for (field, text) in batch where pending[field] == text { pending[field] = nil }
+            }
+            return true
+        }
+        writing = work
+        return await work.value
+    }
+    private static func remove(_ original: TodoItem) async {
+        guard await app.pages.todo.saveEdits(),
+              let t = app.host.todos?.items.first(where: { $0.key == original.key }) else { return }
         if !t.note.trimmed.isEmpty || t.work != nil {
             guard await app.confirm(tr("todo-remove-ask", ["item": t.label]), tr("todo-remove-said"), tr("todo-remove-do")) else { return }
         }
         await app.ask("removeTodo", ["key": .string(t.key)])
     }
     private static func clearAll() async {
+        guard await app.pages.todo.saveEdits() else { return }
         let keys = (app.host.todos?.items ?? []).map(\.key)
         guard !keys.isEmpty,
             await app.confirm(tr("todo-clear-ask"), tr("todo-clear-said", ["count": keys.count]), tr("todo-clear"))
@@ -184,7 +235,10 @@ private extension TodoItem {
                 12, Kit.strong(tr("todo-hand-over")), Kit.hint(tr("todo-hand-over-said")), give(.primary, "todo-give-tip"), toTeam,
                 Kit.hint(tr(some ? "todo-changes-show" : "todo-pick-one"))))
         }
-        let start = Kit.slow(.primary, "doc.on.doc", tr("todo-review")) { await app.ask("prepareReview", ["proposal": nil]) }.align(.fill)
+        let start = Kit.slow(.primary, "doc.on.doc", tr("todo-review")) {
+            guard await app.pages.todo.saveEdits() else { return false }
+            return await app.ask("prepareReview", ["proposal": nil, "revision": JSON(app.host.todos?.revision)])
+        }.align(.fill)
         return Kit.card(col(
             12, Kit.strong(tr("todo-dispatch")), t.split.isEmpty && t.unowned.isEmpty ? Kit.hint(tr("todo-dispatch-empty")) : nil,
             t.split.map { col(4, Kit.role($0.role, ""), Kit.hint(joined($0.steps))) },
@@ -195,11 +249,15 @@ private extension TodoItem {
     }
     func copySelected() { go { [weak self] in await self?.copy(toTeam: false) } }
     private func copy(toTeam: Bool) async {
+        guard await saveEdits() else { return }
         let items = (app.host.todos?.items ?? []).filter(\.checked)
+        if let issue = items.compactMap(\.targetProblem).first { return app.message(issue, problem: true) }
         guard let d = app.data, !items.isEmpty else { return app.message(tr("todo-pick-first"), problem: true) }
+        let revision = app.host.todos?.revision
+        guard let made = await app.call("copyTodos", ["revision": JSON(revision)]),
+              app.data === d, app.host.todos?.revision == revision else { return }
         let order: String, ids: [String], said: String
         if items.contains(where: { $0.work != nil }) {
-            guard let made = await app.call("copyTodos") else { return }
             (order, ids, said) = (made.string ?? "", items.flatMap(\.places), tr("todo-copied", ["count": items.count]))
         } else {
             let baskets = items.map { $0.basket ?? Basket(ids: $0.places, action: "", goals: [], note: $0.note) }
@@ -208,7 +266,7 @@ private extension TodoItem {
         guard toTeam else { return app.copy(order: order, ids: ids, label: tr("todo-order-label", ["count": items.count]), said) }
         if isSending { return }
         isSending = true
-        await TeamPage.send(order)
+        await TeamPage.send(order, revision: revision)
         isSending = false
     }
 

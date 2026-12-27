@@ -178,6 +178,7 @@ public sealed class AnchorDiagnostic
 
 public sealed class Resolved
 {
+    public string? StateScope { get; set; }
     public bool CheckIncomplete { get; set; }
     public List<AnchorDiagnostic> Anchors { get; set; } = new();
     public Dictionary<string, Dictionary<string, LinkInfo>> Links { get; set; } = new();
@@ -381,6 +382,8 @@ public sealed class MapData
 
     public MapDoc Doc { get; }
     public string MapPath { get; }
+    // This is a storage key, never a path to open. The CLI resolves the default checkout.
+    public string StateKey => Doc.Resolved.StateScope is { Length: > 0 } scope ? Path.Combine(MapPath, scope) : MapPath;
     public string Project { get; }
     public string Root { get; }
     public IReadOnlyList<Stage> Stages => Doc.Stages;
@@ -471,7 +474,8 @@ public sealed class MapData
 
     public bool SetDisplayRoles(ProjectState? project)
     {
-        var roles = project != null && MainWindow.SamePath(project.Map, MapPath) ? project.Roles : null;
+        var roles = project != null && MainWindow.SamePath(project.Map, MapPath)
+            && MainWindow.SamePath(project.Repo, Repo) ? project.Roles : null;
         if (displayRoles.Count == (roles?.Count ?? 0)
             && displayRoles.All(pair => roles?.GetValueOrDefault(pair.Key) == pair.Value)) return false;
         displayRoles = roles ?? new Dictionary<string, string>();
@@ -654,6 +658,7 @@ public sealed class MapData
         };
         var resolved = new Resolved
         {
+            StateScope = Doc.Resolved.StateScope,
             CheckIncomplete = Doc.Resolved.CheckIncomplete,
             Anchors = Doc.Resolved.Anchors,
             Links = Doc.Resolved.Links,

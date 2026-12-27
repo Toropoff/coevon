@@ -37,6 +37,7 @@ import Foundation
     // MARK: Starting and ending
 
     func begin() async throws {
+        if isClosing { throw Problem(tr("host-background-service-isn-t-2")) }
         if isConnected { return }
         guard let program = Programs.own("coevon-host", "ARCHMAP_HOST") else {
             throw Problem(tr("host-installation-incomplete-archmap-host"))
@@ -58,7 +59,11 @@ import Foundation
         ready?()
         ready = nil
         switch start ?? .failure(Problem(tr("host-background-service-isn-t"))) {
-        case .success: isConnected = true
+        case .success:
+            guard !isClosing, service?.process === p, p.isRunning else {
+                throw Problem(tr("host-background-service-quit-as"))
+            }
+            isConnected = true
         case .failure(let problem):
             Programs.kill(p)
             throw problem
@@ -90,9 +95,9 @@ import Foundation
                 }
                 rest = Data(rest[from...])
             }
-            all.wait()
-            p.waitUntilExit()
-            let detail = said.words
+            // A helper can keep the diagnostics pipe open after replies end.
+            // Only read the tail after the writer has finished.
+            let detail = all.wait(timeout: .now() + 1) == .success ? said.words : ""
             later { self?.ended(p, detail) }
         }
     }
@@ -174,7 +179,13 @@ import Foundation
         let line = Data((request.description + "\n").utf8)
         let answer: Answer = await withCheckedContinuation { done in
             waiting[id] = { done.resume(returning: $0) }
-            r.line.async { try? r.input.write(contentsOf: line) }
+            r.line.async { [weak self] in
+                do { try r.input.write(contentsOf: line) }
+                catch {
+                    try? r.input.close()
+                    later { self?.ended(r.process, tr("host-background-service-disconnected-so")) }
+                }
+            }
         }
         return try answer.get()
     }

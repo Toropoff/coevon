@@ -75,6 +75,18 @@ impl Shop {
         fs::read_to_string(self.repo.join(file)).unwrap()
     }
 
+    fn blocked_log(&self) -> PathBuf {
+        fs::read_dir(self.root.join("activity/quick"))
+            .unwrap()
+            .find_map(|dir| {
+                let dir = dir.ok()?.path();
+                dir.join("selection.json")
+                    .is_file()
+                    .then(|| dir.join("blocked.jsonl"))
+            })
+            .unwrap()
+    }
+
     fn env<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         for name in ["ARCHMAP_TASK_REPO", "ARCHMAP_TASK_MAP", "COEVON_MAPS"] {
             command.env_remove(name);
@@ -179,6 +191,172 @@ fn stop_in(cwd: &Path) -> String {
 }
 
 #[test]
+fn strict_reports_do_not_pass_when_the_saved_limit_is_stale() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "connected"]);
+    shop.set("login.py", "changed outside the limit");
+    let map = "docs/arch-map.json";
+    shop.set(map, &format!("{}\n", shop.read(map)));
+    let args = ["report", "--strict", "--json", "--no-open"];
+    let output = shop.coevon(&args);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["report"]["scope"]["state"], "stale", "{result}");
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["report"]["verdict"], "stop");
+    let explicit = shop.done(&[&args[..], &["--allow", "login.py", "--allow", map]].concat());
+    assert_eq!(explicit["report"]["scope"]["state"], "in");
+}
+
+#[test]
+fn report_keeps_the_ownership_it_saw_before_the_test_restored_the_map() {
+    let shop = Shop::new();
+    let path = "docs/arch-map.json";
+    let original = shop.read(path);
+    shop.set(path, &original.replace("pay.py:pay", "pay.py"));
+    shop.set("pay.py", "def pay():\n    return 9\n");
+    let data = shop.done(&[
+        "report",
+        "--no-open",
+        "--json",
+        "--test",
+        "git --version >> runs.txt && git restore -- docs/arch-map.json",
+    ]);
+    assert_eq!(shop.read(path), original);
+    assert_eq!(shop.read("runs.txt").lines().count(), 1);
+    let report = &data["report"];
+    let file = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"] == "pay.py")
+        .unwrap();
+    assert_eq!(file["steps"], json!(["A1"]), "{file}");
+    assert_eq!(report["count"], 2);
+    assert_eq!(report["test"]["passed"], true);
+}
+
+#[test]
+fn an_empty_test_command_cannot_certify_a_change() {
+    let shop = Shop::new();
+    shop.set("pay.py", "def pay(): return 4\n");
+    for test in ["", "  \t"] {
+        let output = shop.coevon(&[
+            "report",
+            "--strict",
+            "--json",
+            "--no-open",
+            "--allow",
+            "pay.py",
+            "--test",
+            test,
+        ]);
+        assert!(
+            !output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn blank_commands_saved_by_older_setup_do_not_disable_stop_reports() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report"]].concat());
+    let config = shop.blocked_log().with_file_name("finish.json");
+    let mut watch: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    for blank in ["", "   "] {
+        watch["test"] = json!(blank);
+        fs::write(&config, watch.to_string()).unwrap();
+        shop.set("pay.py", &format!("fresh change {blank}"));
+        let report = shop.stop().unwrap();
+        assert!(
+            report.contains("1 file was changed.") && report.contains("No test was run."),
+            "{report}"
+        );
+        assert_eq!(shop.stop(), None);
+        assert_eq!(fs::read_to_string(&config).unwrap(), watch.to_string());
+    }
+}
+
+#[test]
+fn setup_rejects_empty_test_commands_before_writing_any_file() {
+    let shop = Shop::new();
+    for test in ["", "   "] {
+        let output = shop.coevon(&[REPORT, &["--test", test]].concat());
+        assert!(!output.status.success());
+        assert!(shop.try_git(&["status", "--porcelain"]).stdout.is_empty());
+    }
+}
+
+#[test]
+fn a_report_with_an_unreadable_map_does_not_start_a_command_before_failing() {
+    let shop = Shop::new();
+    shop.set("docs/arch-map.json", "{broken");
+    let result = shop.coevon(&[
+        "report",
+        "--no-open",
+        "--json",
+        "--test",
+        "git --version > runs.txt",
+    ]);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(!shop.repo.join("runs.txt").exists());
+}
+
+#[test]
+fn report_checks_the_setup_files_as_they_were_before_the_test() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "connected"]);
+    shop.set("AGENTS.md", "the rules were changed");
+    let output = shop.coevon(&[
+        "report",
+        "--json",
+        "--no-open",
+        "--strict",
+        "--test",
+        "git restore -- AGENTS.md",
+    ]);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = &result["report"];
+    assert_eq!(report["test"]["passed"], true, "{result}");
+    assert_eq!(report["scope"]["out"], json!(["AGENTS.md"]), "{report}");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn an_empty_stop_file_list_never_runs_the_configured_test() {
+    let shop = Shop::new();
+    shop.set("pay.py", "an unrelated edit");
+    let mut child = shop
+        .env(&mut Command::new(env!("CARGO_BIN_EXE_coevon")))
+        .args([
+            "report",
+            "--listed",
+            "--strict",
+            "--json",
+            "--no-open",
+            "--test",
+            "git no-such-command",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"[]").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["report"], Value::Null);
+}
+
+#[test]
 fn a_finished_tool_shows_what_it_changed_once() {
     let shop = Shop::new();
     let own = json!({"hooks":[{"type":"command","command":"say done"}]});
@@ -221,6 +399,207 @@ fn a_finished_tool_shows_what_it_changed_once() {
     assert_eq!(settings, json!({"hooks":{"Stop":[own]}}));
     assert!(!shop.repo.join(".codex/hooks.json").exists());
     shop.set("pay.py", "def pay():\n    return 5\n");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn a_stop_never_acknowledges_other_edits_made_during_the_test() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report", "--test", "git --version >> login.py"]].concat());
+    shop.set("pay.py", "first draft");
+    let first = shop.stop().unwrap();
+    assert!(first.contains("1 file was changed."), "{first}");
+    let written = shop.read("login.py");
+    assert!(written.contains("git version"), "{written}");
+    let second = shop
+        .stop()
+        .expect("the later edit was silently acknowledged");
+    assert!(first.contains("login.py"), "{first}");
+    assert!(
+        second.contains("login.py") && second.contains("No test was run."),
+        "{second}"
+    );
+    assert_eq!(
+        shop.read("login.py"),
+        written,
+        "test output caused another test"
+    );
+    assert_eq!(shop.stop(), None);
+
+    // A later edit is new work even if it touches the exact same path.
+    shop.set("pay.py", "second draft");
+    shop.stop().unwrap();
+    shop.set("login.py", "fresh edit");
+    let fresh = shop.stop().unwrap();
+    assert!(
+        fresh.contains("Your test:") && fresh.contains("login.py"),
+        "{fresh}"
+    );
+    assert!(shop.read("login.py").contains("git version"));
+}
+
+#[test]
+fn output_of_the_previous_test_does_not_skip_a_replacement_test() {
+    let shop = Shop::new();
+    let original = [REPORT, &["--test", "git --version >> login.py"]].concat();
+    shop.done(&original);
+    shop.set("pay.py", "first draft");
+    shop.stop().unwrap();
+    shop.done(&original);
+    let same = shop.stop().unwrap();
+    assert!(same.contains("No test was run."), "{same}");
+    assert_eq!(shop.stop(), None);
+
+    shop.set("pay.py", "second draft");
+    shop.stop().unwrap();
+    shop.done(&[REPORT, &["--test", "git no-such-command"]].concat());
+    let next = shop.stop().unwrap();
+    assert!(next.contains("Failed: git no-such-command"), "{next}");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn restoring_a_draft_during_the_test_does_not_suppress_a_new_copy() {
+    let shop = Shop::new();
+    shop.done(&[REPORT, &["--test", "git restore -- pay.py"]].concat());
+    for _ in 0..2 {
+        shop.set("pay.py", "same draft");
+        let said = shop.stop().unwrap();
+        assert!(said.contains("Your test:"), "{said}");
+        assert_eq!(shop.stop(), None);
+    }
+}
+
+#[test]
+fn repeated_report_setup_does_not_consume_unseen_edits_or_refusals() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report"]].concat());
+    shop.set("pay.py", "changed before setup was repeated");
+    assert!(!shop.edits("login.py"));
+    assert_eq!(shop.done(REPORT)["changed"], false);
+    let said = shop.stop().expect("the pending work was forgotten");
+    assert!(said.contains("1 file was changed."), "{said}");
+    assert!(said.contains("Blocked edits, by file: 1."), "{said}");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn changing_edit_hooks_only_accounts_for_setup_files_and_preserves_pending_work() {
+    let shop = Shop::new();
+    shop.done(REPORT);
+    shop.set("pay.py", "before a change of limits");
+    shop.done(LIMIT);
+    let said = shop.stop().unwrap();
+    assert!(said.contains("1 file was changed."), "{said}");
+    shop.done(&["init", "--agents", "--unprotect"]);
+    assert_eq!(
+        shop.stop(),
+        None,
+        "removing just the edit hooks is setup too"
+    );
+    shop.set("login.py", "after removing the limit");
+    assert!(shop.stop().unwrap().contains("1 file was changed."));
+}
+
+#[test]
+fn returning_to_preexisting_bytes_after_a_clean_stop_is_new_work() {
+    let shop = Shop::new();
+    shop.set("pay.py", "already present");
+    shop.done(REPORT);
+    assert_eq!(shop.stop(), None);
+    shop.git(&["restore", "--", "pay.py"]);
+    assert_eq!(shop.stop(), None);
+    shop.set("pay.py", "already present");
+    let said = shop.stop().expect("the initial file was exempted forever");
+    assert!(said.contains("1 file was changed."), "{said}");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn a_stop_includes_open_reversions_to_the_old_base_alongside_committed_edits() {
+    let shop = Shop::new();
+    shop.done(REPORT);
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "connected"]);
+    assert_eq!(shop.stop(), None);
+    let original = shop.read("login.py");
+    shop.set("login.py", "intermediate");
+    shop.set("pay.py", "also committed");
+    shop.git(&["commit", "-qam", "two changes"]);
+    shop.set("login.py", &original);
+    let said = shop.stop().unwrap();
+    assert!(said.contains("2 files were changed."), "{said}");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn a_mode_only_change_to_an_already_reported_file_is_new_work() {
+    let shop = Shop::new();
+    shop.git(&["config", "core.filemode", "false"]);
+    shop.done(REPORT);
+    shop.set("pay.py", "a new script");
+    assert!(shop.stop().unwrap().contains("1 file was changed."));
+    shop.git(&["add", "pay.py"]);
+    assert_eq!(shop.stop(), None, "staging the same content is not an edit");
+    for mode in ["--chmod=+x", "--chmod=-x"] {
+        shop.git(&["update-index", mode, "pay.py"]);
+        let said = shop.stop().expect("dropped a mode change");
+        assert!(said.contains("1 file was changed."), "{said}");
+        assert_eq!(shop.stop(), None);
+    }
+}
+
+#[test]
+fn a_later_stop_omits_files_already_reported_and_still_open() {
+    let shop = Shop::new();
+    shop.done(REPORT);
+    shop.set("pay.py", "first");
+    assert!(shop.stop().unwrap().contains("1 file was changed."));
+    shop.set("login.py", "second");
+    let said = shop.stop().unwrap();
+    assert!(said.contains("1 file was changed."), "{said}");
+    shop.set("pay.py", "third");
+    let said = shop.stop().unwrap();
+    assert!(said.contains("1 file was changed."), "{said}");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn a_failed_report_keeps_the_change_pending_for_next_stop() {
+    let shop = Shop::new();
+    shop.done(REPORT);
+    shop.set("pay.py", "first");
+    let shown = shop.stop().unwrap();
+    let page = Path::new(shown.lines().last().unwrap().split_once(": ").unwrap().1);
+    assert!(page.starts_with(&shop.root));
+    fs::remove_file(page).unwrap();
+    fs::create_dir(page).unwrap();
+    shop.set("pay.py", "second");
+    let failed = shop.stop().unwrap();
+    assert!(!failed.contains("Full report:"), "{failed}");
+    fs::remove_dir(page).unwrap();
+    let retry = shop.stop().expect("a failed report consumed the edit");
+    assert!(retry.contains("1 file was changed."), "{retry}");
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn simultaneous_stops_share_one_report() {
+    let shop = Shop::new();
+    shop.done(REPORT);
+    shop.set("login.py", "concurrent stop");
+    let gate = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|threads| {
+        let stop = || {
+            gate.wait();
+            shop.stop()
+        };
+        let other = threads.spawn(stop);
+        [stop(), other.join().unwrap()]
+    });
+    let reports: Vec<_> = results.iter().flatten().collect();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].contains("1 file was changed."), "{reports:?}");
     assert_eq!(shop.stop(), None);
 }
 
@@ -283,6 +662,113 @@ fn a_report_needs_a_commit_to_compare_with() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no commit yet"));
     assert!(!shop.repo.join("CLAUDE.md").exists());
     assert!(!shop.repo.join(".claude").exists());
+}
+
+#[test]
+fn the_first_commit_checks_only_indexed_files_and_accepts_setup() {
+    let shop = Shop::uncommitted();
+    shop.done(&[LIMIT, &["--commits"]].concat());
+    shop.git(&["add", "-A"]);
+    assert!(shop
+        .refused(&["commit", "-qm", "outside"])
+        .contains("login.py"));
+    shop.git(&["rm", "-q", "--cached", "login.py"]);
+    shop.git(&["commit", "-qm", "first"]);
+    assert!(shop.repo.join("login.py").exists());
+}
+
+#[test]
+fn a_staged_edit_with_restored_working_bytes_is_still_outside_the_limit() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report", "--commits"]].concat());
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "connected"]);
+    assert_eq!(shop.stop(), None);
+    let old = shop.read("login.py");
+    for contents in ["first staged edit", "second staged edit"] {
+        shop.set("login.py", contents);
+        shop.git(&["add", "login.py"]);
+        shop.set("login.py", &old);
+        let before = shop.try_git(&["write-tree"]).stdout;
+        let out = shop.coevon(&["report", "--strict", "--json", "--no-open"]);
+        assert!(!out.status.success(), "the index was invisible");
+        let report = &serde_json::from_slice::<Value>(&out.stdout).unwrap()["report"];
+        assert_eq!(report["scope"]["out"], json!(["login.py"]));
+        assert_eq!(report["splitIndex"], json!(["login.py"]));
+        assert_eq!(report["files"][0]["functions"], json!([]));
+        let said = shop.stop().expect("staged change missed");
+        assert!(
+            said.contains("login.py") && said.contains("staged"),
+            "{said}"
+        );
+        assert_eq!(shop.stop(), None);
+        assert_eq!(shop.try_git(&["write-tree"]).stdout, before);
+        assert_eq!(shop.read("login.py"), old);
+    }
+}
+
+#[test]
+fn hidden_staged_addition_cannot_disappear_or_pass_on_working_copy_tests() {
+    let shop = Shop::new();
+    shop.set("new item.py", "a staged copy");
+    shop.git(&["add", "new item.py"]);
+    fs::remove_file(shop.repo.join("new item.py")).unwrap();
+    let report = shop.done(&[
+        "report",
+        "--json",
+        "--no-open",
+        "--allow",
+        ".",
+        "--test",
+        "git --version",
+    ])["report"]
+        .take();
+    assert_eq!(report["count"], 1);
+    assert_eq!(report["splitIndex"], json!(["new item.py"]));
+    assert_eq!(report["test"]["passed"], true);
+    assert_eq!(report["verdict"], "look");
+    assert!(report["brief"].as_str().unwrap().contains("staged"));
+    assert!(!shop.repo.join("new item.py").exists());
+}
+
+#[test]
+fn a_staged_setup_edit_is_not_exempted_by_an_unchanged_working_copy() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--commits"]].concat());
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "connected"]);
+    let old = shop.read("AGENTS.md");
+    shop.set("AGENTS.md", "local draft");
+    shop.git(&["add", "AGENTS.md"]);
+    shop.set("AGENTS.md", &old);
+    let out = shop.coevon(&["report", "--strict", "--json", "--no-open"]);
+    assert!(!out.status.success());
+    let report = &serde_json::from_slice::<Value>(&out.stdout).unwrap()["report"];
+    assert_eq!(report["scope"]["out"], json!(["AGENTS.md"]));
+    assert_eq!(report["splitIndex"], json!(["AGENTS.md"]));
+}
+
+#[test]
+fn setup_content_does_not_exempt_a_later_executable_mode_change() {
+    let shop = Shop::new();
+    shop.git(&["config", "core.filemode", "false"]);
+    shop.done(&[LIMIT, &["--commits"]].concat());
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "connected"]);
+    shop.git(&["update-index", "--chmod=+x", "AGENTS.md"]);
+    let output = shop.coevon(&["report", "--json", "--no-open", "--strict"]);
+    let report = &serde_json::from_slice::<Value>(&output.stdout).unwrap()["report"];
+    let commit = shop.try_git(&["commit", "-qm", "mode only"]);
+    assert!(
+        !commit.status.success() && !output.status.success(),
+        "commit passed = {}, report = {report}",
+        commit.status.success()
+    );
+    assert_eq!(report["scope"]["out"], json!(["AGENTS.md"]));
+    assert!(String::from_utf8_lossy(&commit.stderr).contains("AGENTS.md"));
+    shop.git(&["update-index", "--chmod=-x", "AGENTS.md"]);
+    shop.git(&["update-index", "--chmod=+x", "pay.py"]);
+    shop.git(&["commit", "-qm", "allowed mode change"]);
 }
 
 #[test]
@@ -515,4 +1001,276 @@ fn a_report_leaves_out_what_was_refused_before_the_commit_it_starts_from() {
     let report = shop.coevon(&["report", "--no-open", "--json"]);
     let report: Value = serde_json::from_slice(&report.stdout).unwrap();
     assert_eq!(report["report"]["blocked"], Value::Null, "{report}");
+}
+
+#[test]
+fn blocked_links_need_current_code_at_both_ends() {
+    let shop = Shop::new();
+    let calls_login = "def pay():\n    return login()\n";
+    let login = shop.read("login.py");
+    shop.set("pay.py", calls_login);
+    shop.done(LIMIT);
+    assert!(!shop.edits("login.py"));
+    let connected = || shop.done(&["blocked"])["blocked"]["connected"].take();
+    assert_eq!(connected()[0]["via"], "pay.py");
+    for (file, changed, original) in [
+        ("login.py", "def other():\n    return 2\n", login.as_str()),
+        ("pay.py", "def pay():\n    return other()\n", calls_login),
+    ] {
+        shop.set(file, changed);
+        assert_eq!(connected(), json!([]), "stale {file}");
+        assert!(!shop
+            .coevon(&["blocked", "--allow", "login.py"])
+            .status
+            .success());
+        assert!(!shop.edits("login.py"));
+        shop.set(file, original);
+    }
+    shop.set("login.py", "def login():\n    return 3\n");
+    shop.done(&["index"]);
+    assert_eq!(connected()[0]["canAllow"], true);
+    shop.done(&["blocked", "--allow", "login.py"]);
+    assert!(shop.edits("login.py"));
+}
+
+#[test]
+fn blocked_only_stop_reports_each_new_attempt_once() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report", "--test", "git no-such-command"]].concat());
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "configured"]);
+    assert_eq!(shop.stop(), None);
+    for _ in 0..2 {
+        assert!(!shop.edits("login.py"));
+        let said = shop.stop().expect("no report for a refused edit");
+        assert!(said.contains("Blocked edits, by file: 1."), "{said}");
+        assert!(said.contains("No file was changed."), "{said}");
+        assert!(said.contains("No test was run."), "{said}");
+        let page = said.lines().last().unwrap().split_once(": ").unwrap().1;
+        let html = fs::read_to_string(page).unwrap();
+        assert!(html.contains("login.py  · Attempts:"));
+        assert_eq!(shop.stop(), None, "same event reported twice");
+    }
+    let manual = shop.done(&["report", "--json", "--no-open", "--test", "git --version"]);
+    assert_eq!(manual["report"]["test"]["passed"], true);
+    assert_eq!(manual["report"]["verdict"], "look", "no work to approve");
+    let preview = shop.done(&[LIMIT, &["--preview"]].concat());
+    let log = shop.blocked_log();
+    assert!(
+        preview["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|path| Path::new(path) == log),
+        "{preview}"
+    );
+    assert_eq!(shop.done(&["blocked"])["blocked"]["count"], 1);
+    shop.done(&["blocked", "--clear"]);
+    assert_eq!(shop.stop(), None);
+    shop.set("pay.py", "def pay():\n    return 3\n");
+    let said = shop.stop().unwrap();
+    assert!(said.contains("Failed: git no-such-command"), "{said}");
+    assert!(!shop.edits("login.py"));
+    let said = shop.stop().unwrap();
+    assert!(said.contains("No test was run."), "{said}");
+    assert!(!said.contains("1 file was changed."), "{said}");
+}
+
+#[test]
+fn blocked_patch_does_not_lose_the_refusal_after_many_allowed_edits() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    let allowed = "*** Update File: pay.py\n@@\n-a\n+b\n".repeat(64);
+    let patch =
+        format!("*** Begin Patch\n{allowed}*** Update File: login.py\n@@\n-a\n+b\n*** End Patch");
+    let out = shop.asks("apply_patch", json!({"command":patch}));
+    assert_eq!(out.status.code(), Some(2));
+    let found = shop.done(&["blocked"])["blocked"].take();
+    assert_eq!(found["count"], 1, "{found}");
+    assert_eq!(found["other"][0]["file"], "login.py");
+}
+
+#[test]
+fn a_torn_utf8_tail_cannot_hide_a_refusal_before_the_next_write() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report"]].concat());
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "configured"]);
+    assert!(!shop.edits("login.py"));
+    let log = shop.blocked_log();
+    let mut bytes = fs::read(&log).unwrap();
+    bytes.extend_from_slice(b"{\"at\":123,\"file\":\"\xe5\xa4");
+    fs::write(&log, &bytes).unwrap();
+    let said = shop
+        .stop()
+        .expect("the last complete refusal is still pending");
+    assert!(said.contains("Blocked edits, by file: 1."), "{said}");
+    assert_eq!(shop.stop(), None);
+    let found = shop.done(&["blocked"])["blocked"].take();
+    assert_eq!(found["other"][0]["file"], "login.py");
+    assert_eq!(fs::read(&log).unwrap(), bytes);
+    assert!(!shop.edits("next.py"));
+    assert_eq!(shop.done(&["blocked"])["blocked"]["count"], 2);
+}
+
+#[test]
+fn a_partial_row_cannot_repeat_a_legacy_stop_receipt() {
+    let shop = Shop::new();
+    shop.done(&[LIMIT, &["--report"]].concat());
+    shop.git(&["add", "-A"]);
+    shop.git(&["commit", "-qm", "configured"]);
+    assert!(!shop.edits("login.py"));
+    let log = shop.blocked_log();
+    let mut record: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("event");
+    fs::write(&log, format!("{record}\n")).unwrap();
+    assert!(shop.stop().is_some());
+    fs::write(&log, format!("{record}\n{{\"at\":12")).unwrap();
+    assert_eq!(shop.stop(), None);
+    fs::write(&log, format!("{record}\n{record}\n")).unwrap();
+    assert!(shop.stop().is_some());
+    assert_eq!(shop.stop(), None);
+}
+
+#[test]
+fn malformed_rows_do_not_fabricate_paths_or_hide_later_records() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    assert!(!shop.edits("login.py"));
+    let log = shop.blocked_log();
+    let mut damaged = fs::read(&log).unwrap();
+    let at = damaged.windows(8).position(|s| s == b"login.py").unwrap();
+    damaged[at] = 0xff;
+    fs::write(&log, &damaged).unwrap();
+    assert!(!shop.edits("second.py"));
+    let found = shop.done(&["blocked"])["blocked"].take();
+    assert_eq!(found["count"], 1, "{found}");
+    assert_eq!(found["other"][0]["file"], "second.py");
+}
+
+#[test]
+fn an_interrupted_last_record_does_not_swallow_the_next_refusal() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    let path = shop.blocked_log();
+    fs::write(&path, b"{\"at\":123,\"file\":\"part").unwrap();
+    assert!(!shop.edits("login.py"));
+    let found = &shop.done(&["blocked"])["blocked"];
+    assert_eq!(found["count"], 1, "{found}");
+    assert_eq!(found["other"][0]["file"], "login.py");
+    let mut prior = fs::read(&path).unwrap();
+    prior.extend_from_slice(b"{\"at\":124,\"file\":\"\xe5\xa4");
+    fs::write(&path, prior).unwrap();
+    assert!(!shop.edits("next.py"));
+    assert_eq!(shop.done(&["blocked"])["blocked"]["count"], 2);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.trim_end()).unwrap();
+    assert!(!shop.edits("third.py"));
+    assert_eq!(shop.done(&["blocked"])["blocked"]["count"], 3);
+}
+
+#[test]
+fn blocked_log_never_appends_to_another_file_and_clear_reports_errors() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    let log = shop.blocked_log();
+    let original = shop.read("pay.py");
+    fs::hard_link(shop.repo.join("pay.py"), &log).unwrap();
+    assert!(!shop.edits("login.py"));
+    assert_eq!(shop.read("pay.py"), original);
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    assert!(!shop.coevon(&["blocked", "--clear"]).status.success());
+    shop.done(&["init", "--agents", "--unprotect"]);
+    assert!(!log.with_file_name("selection.json").exists());
+    fs::remove_dir(&log).unwrap();
+    shop.done(&["blocked", "--clear"]);
+}
+
+#[test]
+fn blocked_files_shared_by_locked_stages_are_not_evidence_of_an_allowed_neighbor() {
+    let shop = Shop::new();
+    shop.set("shared.py", "def shared():\n    return 1\n");
+    shop.set(
+        "docs/arch-map.json",
+        &json!({
+            "schema":2,"project":"shop","start":"A1","stages":[
+                {"id":"A","name":"Pay","main":true,"nodes":[
+                    {"id":"A1","title":"Pay","code":["pay.py:pay"]},
+                    {"id":"A2","title":"Shared","code":["shared.py:shared"]}]},
+                {"id":"B","name":"Login","nodes":[
+                    {"id":"B1","title":"Login","code":["login.py:login","shared.py:shared"]}]}
+            ],"links":[{"from":"A2","to":"B1","label":"uses"}]
+        })
+        .to_string(),
+    );
+    assert_eq!(shop.done(LIMIT)["allowed"], json!(["pay.py"]));
+    assert!(!shop.edits("shared.py"));
+    assert!(!shop.edits("login.py"));
+    let blocked = shop.done(&["blocked"])["blocked"].take();
+    assert_eq!(blocked["connected"], json!([]), "{blocked}");
+    assert_eq!(blocked["count"], 2);
+}
+
+#[test]
+fn blocked_totals_include_connections_beyond_the_visible_rows() {
+    let shop = Shop::new();
+    let mut patch = String::from("*** Begin Patch\n");
+    for i in 0..105 {
+        let file = format!("caller{i:03}.py");
+        shop.set(&file, &format!("def caller{i}():\n    return pay()\n"));
+        patch.push_str(&format!("*** Update File: {file}\n@@\n-a\n+b\n"));
+    }
+    patch.push_str("*** End Patch");
+    shop.git(&["add", "-A"]);
+    shop.done(&[LIMIT, &["--report"]].concat());
+    assert_eq!(
+        shop.asks("apply_patch", json!({"command":patch}))
+            .status
+            .code(),
+        Some(2)
+    );
+    let found = shop.done(&["blocked"])["blocked"].take();
+    assert_eq!(found["count"], 105);
+    assert_eq!(found["connectedCount"], 105);
+    assert_eq!(found["connected"].as_array().unwrap().len(), 100);
+    assert_eq!(found["other"], json!([]));
+    let report = shop.done(&["report", "--no-open", "--json"]);
+    let brief = report["report"]["brief"].as_str().unwrap();
+    assert!(brief.contains("and 97 more"), "{brief}");
+    let said = shop.stop().unwrap();
+    assert!(
+        said.contains("Connected to the allowed files: 105"),
+        "{said}"
+    );
+    // The display cap is not part of the edit policy. A mixed batch must still fail as a whole.
+    let bad = shop.coevon(&["blocked", "--allow", "caller104.py", "--allow", "login.py"]);
+    assert!(!bad.status.success());
+    assert_eq!(shop.done(&["connect"])["scope"]["files"], json!(["pay.py"]));
+    shop.done(&["blocked", "--allow", "caller104.py"]);
+    assert!(shop.edits("caller104.py"));
+}
+
+#[test]
+fn blocked_rotation_keeps_concurrent_refusals_and_legacy_rows() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    let log = shop.blocked_log();
+    let old = json!({"at":1,"file":"old.py","op":"edit","tool":"Edit","rule":"locked"});
+    fs::write(&log, format!("{old}\n").repeat(4000)).unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..6 {
+            let shop = &shop;
+            scope.spawn(move || assert!(!shop.edits(&format!("new{i}.py"))));
+        }
+    });
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.len() <= 256 * 1024);
+    assert!(text
+        .lines()
+        .all(|row| serde_json::from_str::<Value>(row).is_ok()));
+    let found = shop.done(&["blocked"])["blocked"].take();
+    assert_eq!(found["count"], 7, "{found}");
+    assert_eq!(found["other"][6]["file"], "old.py");
 }

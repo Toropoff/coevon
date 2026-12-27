@@ -112,12 +112,12 @@ pub const COLORS: [&str; 8] = [
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Group {
+    #[serde(default)]
     pub name: String,
     pub repos: Vec<Repo>,
     /// Ask the remotes what is new once an hour, in the background. The person's own choice: left out of a shared file.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_hourly: bool,
 }
 
@@ -132,6 +132,9 @@ pub struct Repo {
     /// Where to clone it from, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Local identity for a relative origin renamed on import. Never exported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_name: Option<String>,
     /// A very large repository: its map is shown, its code is not read (no changes, no going below the map, no
     /// connections inferred), so it costs little memory.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -140,11 +143,27 @@ pub struct Repo {
 
 impl Group {
     pub fn read(path: &Path) -> io::Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        match Self::read_shared(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
+            result => result,
         }
+    }
+
+    /// Local settings can start empty. A file explicitly selected for
+    /// import, however, must exist at the time of the read.
+    pub fn read_shared(path: &Path) -> io::Result<Self> {
+        let bytes = fs::read(path)?;
+        let mut group: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        for repo in &mut group.repos {
+            if repo.name.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    say("rgroup-empty-member", &[]),
+                ));
+            }
+            repo.url = repo.url.as_deref().and_then(super::git::shareable_url);
+        }
+        Ok(group)
     }
 
     pub fn write(&self, path: &Path) -> io::Result<()> {
@@ -158,19 +177,15 @@ impl Group {
         } else {
             folder_name.trim().to_owned()
         };
-        let mut name = base.to_owned();
-        let mut k = 2;
-        while self.repos.iter().any(|r| r.name == name) {
-            name = format!("{base}-{k}");
-            k += 1;
-        }
+        let name = self.unique_name(&base);
         let short = self.short_for(&name);
         let color = COLORS[self.repos.len() % COLORS.len()].to_owned();
         self.repos.push(Repo {
             name: name.clone(),
             short,
             color,
-            url,
+            url: url.as_deref().and_then(super::git::shareable_url),
+            imported_name: None,
             map_only: false,
         });
         name
@@ -183,8 +198,18 @@ impl Group {
         self.repos.len() != before
     }
 
+    pub fn unique_name(&self, base: &str) -> String {
+        let mut name = base.to_owned();
+        let mut k = 2;
+        while self.repos.iter().any(|r| r.name == name) {
+            name = format!("{base}-{k}");
+            k += 1;
+        }
+        name
+    }
+
     /// The first letters of the name, upper case, made unique in the group.
-    fn short_for(&self, name: &str) -> String {
+    pub fn short_for(&self, name: &str) -> String {
         let letters: String = name
             .chars()
             .filter(|c| c.is_alphanumeric())
@@ -271,6 +296,28 @@ mod tests {
             Places::read(&temp.path().join("places.json")).unwrap(),
             places
         );
+    }
+
+    #[test]
+    fn group_addresses_leave_out_credentials_even_in_older_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shared.json");
+        let private = "https://user:private@example.invalid/team/fw.git?token=private#fragment";
+        let public = "https://example.invalid/team/fw.git";
+        let mut group = Group::default();
+        group.add("fw", Some(private.into()));
+        assert_eq!(group.repos[0].url.as_deref(), Some(public));
+        group.write(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("private"));
+        for url in [private, "https://private@example.invalid/team/fw.git"] {
+            let file = serde_json::json!({"repos":[{"name":"fw","url":url}]});
+            fs::write(&path, file.to_string()).unwrap();
+            assert_eq!(
+                Group::read(&path).unwrap().repos[0].url.as_deref(),
+                Some(public)
+            );
+        }
+        assert_eq!(crate::repo_group::git::folder_for(private), "fw");
     }
 
     #[test]

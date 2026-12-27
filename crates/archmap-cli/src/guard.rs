@@ -24,7 +24,7 @@ pub struct Options {
     probe: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     revision: String,
@@ -62,6 +62,24 @@ pub fn digest(text: &[u8]) -> String {
 
 pub fn location(view: &View) -> Result<PathBuf, String> {
     guide::index::local_file(view.ws, view.path, view.activity_root, "selection.json")
+}
+
+/// Serialize writers across hook processes. The lock survives replacement of either the selection or the log.
+/// Bound the wait so contention cannot outlast the edit hook.
+pub fn lock(view: &View) -> Result<std::fs::File, String> {
+    let path = guide::index::local_file(view.ws, view.path, view.activity_root, "selection.lock")?;
+    let lock = crate::setup::open_append(&path)?;
+    for delay in [5, 10, 20, 40, 80, 160, 320] {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    lock.try_lock().map_err(|e| e.to_string())?;
+    Ok(lock)
 }
 
 /// The rules and the map itself are never opened to a tool, nor is anything outside the mapped code.
@@ -156,6 +174,8 @@ impl Selection {
     }
 }
 
+pub const MAX_PATCH_FILES: usize = 256;
+
 fn patch_files(command: &str) -> Result<Vec<PathBuf>, String> {
     let invalid = || say("guard-patch", &[]);
     let mut lines = command.trim().lines();
@@ -171,7 +191,7 @@ fn patch_files(command: &str) -> Result<Vec<PathBuf>, String> {
             return Err(invalid());
         }
         if let Some(path) = line.strip_prefix("*** Update File: ") {
-            if path.is_empty() || path.trim() != path || files.len() >= 256 {
+            if path.is_empty() || path.trim() != path || files.len() >= MAX_PATCH_FILES {
                 return Err(invalid());
             }
             files.push(PathBuf::from(path));

@@ -16,6 +16,7 @@ const CBM: &str = "tools/cbm-0.9.0/codebase-memory-mcp.exe";
 /// runs the selected release's CLI, so agent settings that name it keep working after upgrades and rollbacks.
 const ENTRY_DIR: &str = "bin";
 const ENTRY_NAME: &str = "coevon.exe";
+const ENTRIES: [&str; 2] = ["Coevon.exe", "bin/coevon.exe"];
 /// Tells the CLI which stable path started it, for `mcp-config` to print instead of a release folder.
 const ENTRY_VAR: &str = "COEVON_ENTRY";
 /// Where shortcuts take their icon from: the selected release's own icon, kept beside the launcher, so a shortcut always
@@ -77,6 +78,14 @@ fn copy_self(path: &Path) -> R<()> {
     tmp.persist_noclobber(path)?;
     Ok(())
 }
+fn checked_entry(root: &Path, name: &str) -> R<PathBuf> {
+    let path = package::checked_file(root, name)?;
+    if fs::metadata(&path)?.len() == 0 {
+        return Err(format!("Empty installation entry: {}", path.display()).into());
+    }
+    Ok(path)
+}
+
 /// The installation this program belongs to when it runs as `<root>\bin\coevon.exe`, the `coevon` command.
 fn entry_root(exe: &Path) -> Option<PathBuf> {
     let bin = exe.parent()?;
@@ -224,6 +233,27 @@ impl Install {
         }
         Ok((path, m))
     }
+    fn verified_release(&self, id: &str) -> R<Manifest> {
+        let (path, manifest) = self.release(id)?;
+        verify(&path, None, &manifest)?;
+        Ok(manifest)
+    }
+
+    // A damaged current version must not displace the only working rollback.
+    // The files themselves stay in place, even when neither pointer is usable.
+    fn rollback_target(&self, old: Active, activating: &str) -> Option<String> {
+        for id in [Some(old.current), old.previous].into_iter().flatten() {
+            if id == activating {
+                continue;
+            }
+            match self.verified_release(&id) {
+                Ok(_) => return Some(id),
+                Err(e) => eprintln!("Cannot use release {id} for rollback: {e}"),
+            }
+        }
+        None
+    }
+
     fn save(&self, a: &Active) -> R<()> {
         atomic(
             &self.root.join("active.json"),
@@ -233,7 +263,8 @@ impl Install {
     }
     fn install(&self, source: &Path, id: &str, manifest: &Manifest) -> R<()> {
         let _lease = self.lock()?;
-        let prev = if self.root.join("active.json").exists() {
+        self.check_entries()?;
+        let prev = if self.root.join("active.json").try_exists()? {
             Some(self.active()?)
         } else {
             None
@@ -245,8 +276,7 @@ impl Install {
         }
         let dest = releases.join(id);
         if dest.exists() {
-            let (p, m) = self.release(id)?;
-            verify(&p, None, &m)?;
+            self.verified_release(id)?;
         } else {
             let stage = tempfile::Builder::new()
                 .prefix(".staging-")
@@ -261,48 +291,78 @@ impl Install {
             }
             fs::rename(stage.path(), &dest)?;
         }
-        // The small first-install launcher remains the compatible entry point for
-        // format 1. Both product binaries and all app assets are release-local.
-        let launcher = self.root.join("Coevon.exe");
-        if !launcher.exists() {
-            copy_self(&launcher)?;
+        if prev.as_ref().is_some_and(|a| a.current == id) {
+            return self.place_entries();
         }
-        self.place_entry()?;
-        if prev.as_ref().is_none_or(|a| a.current != id) {
-            self.save(&Active {
-                current: id.into(),
-                previous: prev.map(|a| a.current),
-            })?;
+        let previous = prev.and_then(|a| self.rollback_target(a, id));
+        self.place_entries()?;
+        self.save(&Active {
+            current: id.into(),
+            previous,
+        })?;
+        Ok(())
+    }
+    // Activation may create missing entries but must never replace a broken one.
+    fn check_entries(&self) -> R<()> {
+        // The command cannot sit beside Coevon.exe on a case-insensitive volume.
+        let folder = self.root.join(ENTRY_DIR);
+        if folder.try_exists()? && (!folder.is_dir() || dunce::canonicalize(&folder)? != folder) {
+            return Err("Redirected command directory".into());
+        }
+        for name in ENTRIES {
+            match fs::symlink_metadata(self.root.join(name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => checked_entry(&self.root, name)?,
+            };
         }
         Ok(())
     }
-    /// `<root>\bin\coevon.exe`, created once like the launcher. Windows ignores case, so the command cannot sit beside
-    /// `Coevon.exe` in the root, and a folder of its own is what an installer adds to PATH.
-    fn place_entry(&self) -> R<()> {
+    fn verify_entries(&self) -> R<()> {
+        self.check_entries()?;
+        // Pre-command installations have no bin directory, and the earliest
+        // format-1 launcher was named "ArchMap Rust.exe". Never repair here.
+        if self.root.join(ENTRY_DIR).try_exists()? {
+            checked_entry(&self.root, ENTRIES[1])?;
+            checked_entry(&self.root, ENTRIES[0])?;
+        } else if self.root.join(ENTRIES[0]).try_exists()? {
+            checked_entry(&self.root, ENTRIES[0])?;
+        } else {
+            checked_entry(&self.root, "ArchMap Rust.exe")?;
+        }
+        Ok(())
+    }
+
+    fn place_entries(&self) -> R<()> {
+        // Staging may take time. Recheck both paths before creating either.
+        self.check_entries()?;
         let folder = self.root.join(ENTRY_DIR);
         fs::create_dir_all(&folder)?;
         if dunce::canonicalize(&folder)? != folder {
             return Err("Redirected command directory".into());
         }
-        let entry = folder.join(ENTRY_NAME);
-        if !entry.exists() {
-            copy_self(&entry)?;
+        for name in ENTRIES {
+            let path = self.root.join(name);
+            if !path.try_exists()? {
+                copy_self(&path)?;
+            }
+            checked_entry(&self.root, name)?;
         }
         Ok(())
-    }
-    fn entry(&self) -> PathBuf {
-        self.root.join(ENTRY_DIR).join(ENTRY_NAME)
     }
     fn rollback(&self) -> R<()> {
         let _lease = self.lock()?;
         let a = self.active()?;
-        let prior = a.previous.ok_or("No previous release")?;
-        let (path, m) = self.release(&prior)?;
-        verify(&path, None, &m)?;
-        self.save(&Active {
-            current: prior,
-            previous: Some(a.current),
-        })
+        let prior = a
+            .previous
+            .as_ref()
+            .filter(|prior| *prior != &a.current)
+            .ok_or("No previous release")?;
+        self.verified_release(prior)?;
+        let current = prior.clone();
+        let previous = self.rollback_target(a, &current);
+        self.place_entries()?;
+        self.save(&Active { previous, current })
     }
     fn launch(&self, cli: bool, args: &[OsString]) -> R<ExitCode> {
         let mut cmd = self.command(cli, args)?;
@@ -348,9 +408,10 @@ impl Install {
         if m.files.contains_key(CBM) {
             cmd.env("ARCHMAP_CBM", package::checked_file(&p, CBM)?);
         }
-        let entry = self.entry();
-        if cli && entry.is_file() {
-            cmd.env(ENTRY_VAR, entry);
+        if cli {
+            if let Ok(entry) = checked_entry(&self.root, &format!("{ENTRY_DIR}/{ENTRY_NAME}")) {
+                cmd.env(ENTRY_VAR, entry);
+            }
         }
         Ok(cmd)
     }
@@ -406,8 +467,12 @@ fn run() -> R<ExitCode> {
         }
         Some(Action::Verify) => {
             let i = Install::open(&root, false)?;
-            let (p, m) = i.release(&i.active()?.current)?;
-            verify(&p, None, &m)?;
+            let selected = i.active()?.current;
+            let m = i.verified_release(&selected)?;
+            i.verify_entries()?;
+            if i.active()?.current != selected {
+                return Err("Active release changed during verification".into());
+            }
             println!("Verified {} ({} files)", m.release, m.files.len());
         }
         Some(Action::Status) => {
@@ -470,6 +535,45 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_payload_key_is_not_silently_overwritten_before_validation() {
+        let package = tempfile::tempdir().unwrap();
+        let (_, manifest) = release_package(package.path());
+        let path = package.path().join("manifest.json");
+        let json = serde_json::to_string(&manifest).unwrap();
+        // The escaped spelling decodes to the same key. A normal map
+        // deserializer would keep only the later, valid digest.
+        let duplicated = json.replacen(
+            r#""files":{"#,
+            r#""files":{"coevon\u002eexe":"invalid","#,
+            1,
+        );
+        assert_ne!(duplicated, json);
+        fs::write(path, duplicated).unwrap();
+        assert!(load(package.path()).is_err());
+    }
+
+    #[test]
+    fn a_payload_file_cannot_also_be_a_directory_or_the_manifest() {
+        let package = tempfile::tempdir().unwrap();
+        let (_, mut manifest) = release_package(package.path());
+        for name in [
+            "COEVON.exe/file",
+            "THIRD-PARTY",
+            "Manifest.JSON",
+            "manifest.json/file",
+        ] {
+            manifest.files.insert(name.into(), "1".repeat(64));
+            fs::write(
+                package.path().join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(load(package.path()).is_err(), "{name}");
+            manifest.files.remove(name);
+        }
+    }
+
+    #[test]
     fn only_bin_coevon_in_an_installation_is_the_coevon_command() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("archmap-rust.root"), MARKER).unwrap();
@@ -496,6 +600,228 @@ mod tests {
             None,
             "not an installation"
         );
+    }
+
+    #[test]
+    fn empty_programs_cannot_be_accepted_even_with_a_matching_manifest() {
+        let package = tempfile::tempdir().unwrap();
+        let (_, mut manifest) = release_package(package.path());
+        let path = package.path().join("manifest.json");
+        let empty = package.path().join("empty.txt");
+        fs::write(&empty, []).unwrap();
+        manifest
+            .files
+            .insert("empty.txt".into(), hash(&empty).unwrap());
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        load(package.path()).unwrap();
+        for name in [
+            "coevon.exe",
+            "coevon-host.exe",
+            "coevon-desktop.exe",
+            "coevon-desktop.dll",
+        ] {
+            let file = package.path().join(name);
+            fs::write(&file, []).unwrap();
+            let original = manifest
+                .files
+                .insert(name.into(), hash(&file).unwrap())
+                .unwrap();
+            fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(load(package.path()).is_err(), "{name}");
+            manifest.files.insert(name.into(), original);
+            fs::write(&file, name).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_broken_intermediate_release_does_not_evict_the_good_rollback() {
+        let folder = tempfile::tempdir().unwrap();
+        let install = Install::open(folder.path(), true).unwrap();
+        let publish = |version: &str| {
+            let package = tempfile::tempdir().unwrap();
+            let (_, mut manifest) = release_package(package.path());
+            manifest.release = version.into();
+            fs::write(
+                package.path().join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let (id, m) = load(package.path()).unwrap();
+            install.install(package.path(), &id, &m).unwrap();
+            id
+        };
+        let first = publish("one");
+        let second = publish("two");
+        assert_eq!(install.active().unwrap().previous.as_ref(), Some(&first));
+        let broken = install
+            .root
+            .join("releases")
+            .join(&second)
+            .join("coevon-host.exe");
+        fs::write(&broken, b"damaged").unwrap();
+        let third = publish("three");
+        assert_eq!(install.active().unwrap().previous.as_ref(), Some(&first));
+        assert_eq!(fs::read(&broken).unwrap(), b"damaged");
+        install.rollback().unwrap();
+        let active = install.active().unwrap();
+        assert_eq!(active.current, first);
+        assert_eq!(active.previous.as_ref(), Some(&third));
+        install.rollback().unwrap();
+        assert_eq!(install.active().unwrap().current, third);
+    }
+
+    #[test]
+    fn only_activation_repairs_missing_entries_and_old_launchers_need_no_command() {
+        let root = tempfile::tempdir().unwrap();
+        let install = Install::open(root.path(), true).unwrap();
+        let old = install.root.join("ArchMap Rust.exe");
+        fs::write(&old, b"old launcher").unwrap();
+        install.verify_entries().unwrap();
+        assert!(!install.root.join(ENTRY_DIR).exists());
+        install.place_entries().unwrap();
+        for name in ENTRIES {
+            let path = install.root.join(name);
+            fs::remove_file(&path).unwrap();
+            assert!(install.verify_entries().is_err(), "{name}");
+            assert!(!path.exists());
+            install.place_entries().unwrap();
+            install.verify_entries().unwrap();
+        }
+        assert_eq!(fs::read(old).unwrap(), b"old launcher");
+    }
+
+    #[test]
+    fn rollback_must_leave_the_active_release_alone_if_an_entry_is_broken() {
+        let package = tempfile::tempdir().unwrap();
+        let (first, mut m) = release_package(package.path());
+        let root = tempfile::tempdir().unwrap();
+        let install = Install::open(root.path(), true).unwrap();
+        install.install(package.path(), &first, &m).unwrap();
+        m.release = "next".into();
+        fs::write(
+            package.path().join("manifest.json"),
+            serde_json::to_vec(&m).unwrap(),
+        )
+        .unwrap();
+        let (next, m) = load(package.path()).unwrap();
+        install.install(package.path(), &next, &m).unwrap();
+        let active = install.root.join("active.json");
+        let before = fs::read(&active).unwrap();
+        for name in ["Coevon.exe", "bin/coevon.exe"] {
+            let entry = install.root.join(name);
+            let bytes = fs::read(&entry).unwrap();
+            fs::write(&entry, []).unwrap();
+            assert!(install.rollback().is_err(), "{name}");
+            assert_eq!(fs::read(&active).unwrap(), before);
+            assert!(fs::read(&entry).unwrap().is_empty());
+            fs::remove_file(&entry).unwrap();
+            fs::create_dir(&entry).unwrap();
+            assert!(install.rollback().is_err(), "{name}");
+            assert_eq!(fs::read(&active).unwrap(), before);
+            fs::remove_dir(&entry).unwrap();
+            fs::write(&entry, bytes).unwrap();
+        }
+        // Older installations did not necessarily include the command.
+        fs::remove_file(install.root.join("bin/coevon.exe")).unwrap();
+        install.rollback().unwrap();
+        assert_eq!(install.active().unwrap().current, first);
+        assert!(checked_entry(&install.root, "bin/coevon.exe").is_ok());
+    }
+
+    #[test]
+    fn legacy_desktop_components_can_be_absent_but_not_declared_empty() {
+        let package = tempfile::tempdir().unwrap();
+        let (_, mut m) = release_package(package.path());
+        m.files.retain(|k, _| !k.starts_with("coevon"));
+        for name in ["archmap.exe", "archmap-desktop.exe"] {
+            let file = package.path().join(name);
+            fs::write(&file, name).unwrap();
+            m.files.insert(name.into(), hash(&file).unwrap());
+        }
+        let manifest = package.path().join("manifest.json");
+        fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+        load(package.path()).unwrap();
+        for name in ["archmap-host.exe", "archmap-desktop.dll", CBM] {
+            fs::create_dir_all(package.path().join(name).parent().unwrap()).unwrap();
+            let file = package.path().join(name);
+            fs::write(&file, []).unwrap();
+            m.files.insert(name.into(), hash(&file).unwrap());
+            fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+            assert!(load(package.path()).is_err(), "{name}");
+            m.files.remove(name);
+        }
+    }
+
+    #[test]
+    fn current_packages_also_validate_the_legacy_launcher_copies() {
+        let package = tempfile::tempdir().unwrap();
+        let (_, mut manifest) = release_package(package.path());
+        for name in [
+            "archmap.exe",
+            "archmap-desktop.exe",
+            "ArchMap-Desktop.exe",
+            "ARCHMAP.EXE",
+        ] {
+            let path = package.path().join(name);
+            fs::write(&path, []).unwrap();
+            manifest.files.insert(name.into(), hash(&path).unwrap());
+            fs::write(
+                package.path().join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(load(package.path()).is_err(), "{name}");
+            manifest.files.remove(name);
+        }
+    }
+
+    #[test]
+    fn a_bad_command_does_not_leave_a_new_launcher_or_a_staged_release() {
+        let package = tempfile::tempdir().unwrap();
+        let (id, m) = release_package(package.path());
+        let root = tempfile::tempdir().unwrap();
+        let install = Install::open(root.path(), true).unwrap();
+        fs::create_dir(install.root.join("bin")).unwrap();
+        let bad = install.root.join("bin/coevon.exe");
+        fs::write(&bad, []).unwrap();
+        assert!(install.install(package.path(), &id, &m).is_err());
+        assert!(!install.root.join("Coevon.exe").exists());
+        assert!(!install.root.join("releases").join(id).exists());
+        assert!(!install.root.join("active.json").exists());
+        assert!(fs::read(&bad).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_entry_points_are_preserved_and_cannot_activate_a_release() {
+        let package = tempfile::tempdir().unwrap();
+        let (id, manifest) = release_package(package.path());
+        for name in ["Coevon.exe", "bin/coevon.exe"] {
+            let root = tempfile::tempdir().unwrap();
+            let install = Install::open(root.path(), true).unwrap();
+            let path = install.root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, []).unwrap();
+            assert!(
+                install.install(package.path(), &id, &manifest).is_err(),
+                "{name}"
+            );
+            assert!(!install.root.join("active.json").exists());
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_directory_at_either_entry_point_cannot_activate_a_release() {
+        let package = tempfile::tempdir().unwrap();
+        let (id, manifest) = release_package(package.path());
+        for path in ["Coevon.exe", "bin/coevon.exe"] {
+            let root = tempfile::tempdir().unwrap();
+            let install = Install::open(root.path(), true).unwrap();
+            fs::create_dir_all(install.root.join(path)).unwrap();
+            assert!(install.install(package.path(), &id, &manifest).is_err());
+            assert!(!install.root.join("active.json").exists());
+            assert!(install.root.join(path).is_dir());
+        }
     }
 
     #[test]

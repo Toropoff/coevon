@@ -1,6 +1,7 @@
 //! Goes through the window as a person would, from a list of steps in a file, for the checks before a release. Only a debug
 //! build has this. The Mac's window reads the same lists, see `desktop/mac/Sources/Coevon/Shell/Drive.swift`.
 //!
+//! Click a translated action by key and a list item by its displayed text.
 //! One step a line. A name is what a control says, `@key` for the words of that key in the language shown. `click NAME`,
 //! `fill NAME | WORDS`, `see NAME`, `gone NAME`, `off NAME` (there, but it can't be used), `said WORDS | OTHER WORDS` (a message
 //! that has come up, with any of these), `pick NAME` (from a menu of the window), `folder PATH` (what is chosen
@@ -70,13 +71,18 @@ fn words(name: &str) -> String {
 
 async fn step(what: &str, rest: &str, out: &Path) -> bool {
     let (name, more) = rest.split_once(" | ").unwrap_or((rest, ""));
+    let keyed = name.trim().starts_with('@');
     let name = words(name.trim());
+    // A task row may already mention a future action, even for a different
+    // task. Waiting for the action and clicking it must use the same scope.
+    let in_scope =
+        |w: &gtk::Widget| !keyed || button(w).is_none_or(|b| !b.has_css_class("row-button"));
     match what {
         "wait" => wait(rest.parse().expect("milliseconds")).await,
         "names" => names(),
         "click" => {
             for _ in 0..2 {
-                let Some(b) = settled(&name).await else {
+                let Some(b) = settled(&name, &in_scope).await else {
                     return false;
                 };
                 if press(&b).await {
@@ -104,6 +110,9 @@ async fn step(what: &str, rest: &str, out: &Path) -> bool {
         }
         "pick" => {
             for m in menus(app().window.upcast_ref()) {
+                // A keyboard/automation invocation can start without a
+                // focused widget. Give the popover a valid focus owner.
+                let _ = m.grab_focus();
                 m.popup();
                 wait(400).await;
                 if let Some(b) = find(&name, &|w| button(w).is_some_and(|b| b.is_sensitive()))
@@ -125,7 +134,7 @@ async fn step(what: &str, rest: &str, out: &Path) -> bool {
         "folder" => {
             *FOLDER.lock().unwrap() = Some(rest.into());
         }
-        "see" => return soon(&name, |_| true).await.is_some(),
+        "see" => return soon(&name, in_scope).await.is_some(),
         "said" => {
             for _ in 0..480 {
                 let said = SAID.lock().unwrap().clone();
@@ -140,13 +149,15 @@ async fn step(what: &str, rest: &str, out: &Path) -> bool {
             return false;
         }
         "off" => {
-            return soon(&name, |w| button(w).is_some_and(|b| !b.is_sensitive()))
-                .await
-                .is_some();
+            return soon(&name, |w| {
+                in_scope(w) && button(w).is_some_and(|b| !b.is_sensitive())
+            })
+            .await
+            .is_some();
         }
         "gone" => {
             for _ in 0..480 {
-                if find(&name, &|_| true).is_none() {
+                if find(&name, &in_scope).is_none() {
                     return true;
                 }
                 wait(250).await;
@@ -248,10 +259,13 @@ fn button(w: &gtk::Widget) -> Option<gtk::Widget> {
 }
 /// The button that these words are on, once it has stood there for a moment: a person does not click on a page that is still
 /// being built.
-async fn settled(name: &str) -> Option<gtk::Widget> {
+async fn settled(name: &str, in_scope: impl Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
     let mut last = None;
     for _ in 0..240 {
-        let now = soon(name, |w| button(w).is_some_and(|b| b.is_sensitive())).await?;
+        let now = soon(name, |w| {
+            in_scope(w) && button(w).is_some_and(|b| b.is_sensitive())
+        })
+        .await?;
         let now = button(&now);
         if now.is_some() && now == last {
             return now;

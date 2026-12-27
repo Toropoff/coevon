@@ -55,17 +55,20 @@ impl Workspace {
         Ok(Self { repo, source })
     }
 
-    pub fn bind(path: &Path, doc: &MapDocument, requested: Option<&Path>) -> Result<Self, String> {
-        let p = dunce::canonicalize(path).map_err(|e| e.to_string())?;
-        let dir = p
+    /// A map directly in the project, or in its docs folder.
+    pub fn map_folder(path: &Path) -> Result<&Path, String> {
+        let dir = path
             .parent()
             .ok_or_else(|| say("map-edit-map-path-has-no", &[]))?;
-        let default = if dir.ends_with("docs") {
+        Ok(if dir.ends_with("docs") {
             dir.parent().unwrap_or(dir)
         } else {
             dir
-        };
-        let original = doc.extra.get("repo").and_then(Value::as_str).map(Path::new);
+        })
+    }
+
+    pub fn bind(path: &Path, doc: &MapDocument, requested: Option<&Path>) -> Result<Self, String> {
+        let p = dunce::canonicalize(path).map_err(|e| e.to_string())?;
         let task = std::env::var_os("ARCHMAP_TASK_REPO").map(PathBuf::from);
         if let (Some(t), Some(r)) = (&task, requested) {
             if dunce::canonicalize(t).map_err(|e| e.to_string())?
@@ -74,7 +77,32 @@ impl Workspace {
                 return Err(say("map-edit-workspace-mismatch-task-bound", &[]));
             }
         }
-        let binding = task.as_deref().or(requested);
+        Self::resolve(&p, doc, task.as_deref().or(requested))
+    }
+
+    /// Shared by host preferences and the native window. Retain the historical
+    /// map-only key for its own checkout, even when explicitly selected.
+    pub fn state_scope(&self, path: &Path, doc: &MapDocument, explicit: bool) -> Option<String> {
+        if !explicit && std::env::var_os("ARCHMAP_TASK_REPO").is_none() {
+            return None;
+        }
+        if dunce::canonicalize(path)
+            .ok()
+            .and_then(|p| Self::resolve(&p, doc, None).ok())
+            .is_some_and(|default| default.repo == self.repo)
+        {
+            return None;
+        }
+        use sha2::{Digest, Sha256};
+        Some(format!(
+            "workspace-{:x}",
+            Sha256::digest(self.repo.to_string_lossy().as_bytes())
+        ))
+    }
+
+    fn resolve(path: &Path, doc: &MapDocument, binding: Option<&Path>) -> Result<Self, String> {
+        let default = Self::map_folder(path)?;
+        let original = doc.extra.get("repo").and_then(Value::as_str).map(Path::new);
         let repo = dunce::canonicalize(binding.or(original).unwrap_or(default))
             .map_err(|e| e.to_string())?;
         let raw = Path::new(doc.extra.get("root").and_then(Value::as_str).unwrap_or("."));

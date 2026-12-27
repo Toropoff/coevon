@@ -123,24 +123,13 @@ import CoevonCore
             else { return false }
             topics = [picked]
         }
-        let isFree = app.host.chat.map { $0.live == nil && $0.feedbackTo == nil && $0.files.isEmpty && $0.draft.isEmpty } ?? false
-        if !isFree || app.pages.chat.hasDraft {
-            app.openChat()
-            app.message(tr("guide-keep-draft"))
-            return false
-        }
         let ids = Set(topics.flatMap { g.doc.groups[$0].ids })
         if ids.isEmpty { return false }
-        app.select(d.sorted(ids))
-        await app.ask(about: "Ask")
-        guard let c = app.host.chat, c.mode == "Ask", c.live == nil, c.draft.isEmpty, c.files.isEmpty, Set(c.steps) == ids,
-            GuidePage.isStill(d, g), !app.pages.chat.hasDraft
-        else { return false }
         var lines = [tr("guide-prompt", ["names": joined(topics.map(g.name))])]
         lines += topics.flatMap { g.doc.groups[$0].routes }.prefix(8).map { "\($0.file):\($0.line)  \($0.label)" }
         lines += g.doc.links.filter { topics.contains($0.from) || topics.contains($0.to) }.prefix(12).map { l in
             "\(g.name(l.from)) → \(g.name(l.to)) \(l.label)" + (l.line > 0 ? " (\(l.file):\(l.line))" : "")
         }
-        return await app.ask("chatDraft", ["text": .string(lines.joined(separator: "\n"))])
+        return await app.focusChat(d, mode: "Ask", steps: d.sorted(ids), text: lines.joined(separator: "\n"))
     }
 }

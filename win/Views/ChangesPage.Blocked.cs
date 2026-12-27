@@ -13,7 +13,7 @@ namespace ArchMap.Views;
 public sealed partial class ChangesPage
 {
     sealed record BlockedFile(string File, int Count, string[] Ops, string? Via, bool CanAllow);
-    sealed record BlockedEdits(int Count, List<BlockedFile> Connected, List<BlockedFile> Other);
+    sealed record BlockedEdits(int Count, List<BlockedFile> Connected, List<BlockedFile> Other, int? ConnectedCount);
 
     // What the guard refused, on the map it was asked for, and what it was last asked about.
     BlockedEdits? blocked;
@@ -60,7 +60,7 @@ public sealed partial class ChangesPage
     {
         var clear = Kit.Ghost("\uE75C", Tr.T("blocked-clear"), () => ChangeBlocked(map, null, "--clear"), Tr.T("blocked-clear-tip"));
         var all = Kit.Column(10, Kit.Split(Kit.Column(2, Kit.Strong(Tr.T("blocked-title")),
-            Kit.Hint(Tr.T("blocked-files", ("count", found.Count), ("connected", found.Connected.Count)))), clear));
+            Kit.Hint(Tr.T("blocked-files", ("count", found.Count), ("connected", found.ConnectedCount ?? found.Connected.Count)))), clear));
         foreach (var (tone, title, files) in new[] {
             ("warn", "viewer-blocked-connected", found.Connected), ((string?)null, "viewer-blocked-other", found.Other) })
         {

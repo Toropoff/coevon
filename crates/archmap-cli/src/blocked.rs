@@ -10,13 +10,13 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// How large the record may grow, and how many of its newest lines are kept then.
-const MOST: u64 = 256 * 1024;
+const MOST: usize = 256 * 1024;
 const KEPT: usize = 500;
 /// How many files are listed.
 const LISTED: usize = 100;
@@ -45,6 +45,9 @@ pub enum Op {
 struct Attempt {
     /// Seconds since 1970.
     at: i64,
+    /// A single tool call can have many rows. Even identical calls within the same second need distinct receipts.
+    #[serde(default)]
+    event: String,
     /// Relative to the repository; in full when it is outside.
     file: String,
     op: Op,
@@ -52,7 +55,7 @@ struct Attempt {
     rule: String,
 }
 
-fn location(view: &View) -> Result<PathBuf, String> {
+pub(crate) fn location(view: &View) -> Result<PathBuf, String> {
     guide::index::local_file(view.ws, view.path, view.activity_root, "blocked.jsonl")
 }
 
@@ -73,11 +76,16 @@ fn plain(path: &Path) -> PathBuf {
 }
 
 /// The files an event asks to change, and how. Reads what it can: the event was refused already.
-fn wanted(event: &Value) -> Vec<(PathBuf, Op)> {
-    const FILES: usize = 64;
+fn wanted(event: &Value) -> Vec<(&Path, Op)> {
     let data = &event["tool_input"];
-    let path = |key: &str| data[key].as_str().map(PathBuf::from);
-    let mut files = match event["tool_name"].as_str() {
+    let path = |key: &str, op| {
+        data[key]
+            .as_str()
+            .map(|p| (Path::new(p), op))
+            .into_iter()
+            .collect()
+    };
+    match event["tool_name"].as_str() {
         Some("apply_patch") => data["command"]
             .as_str()
             .unwrap_or_default()
@@ -90,24 +98,15 @@ fn wanted(event: &Value) -> Vec<(PathBuf, Op)> {
                     ("*** Move to: ", Op::Move),
                 ]
                 .into_iter()
-                .find_map(|(head, op)| Some((PathBuf::from(line.strip_prefix(head)?), op)))
+                .find_map(|(head, op)| Some((Path::new(line.strip_prefix(head)?), op)))
             })
+            .take(guard::MAX_PATCH_FILES)
             .collect(),
-        Some("NotebookEdit") => path("notebook_path")
-            .map(|p| (p, Op::Edit))
-            .into_iter()
-            .collect(),
-        Some("Write") => path("file_path")
-            .map(|p| (p, Op::Create))
-            .into_iter()
-            .collect(),
-        _ => path("file_path")
-            .map(|p| (p, Op::Edit))
-            .into_iter()
-            .collect::<Vec<_>>(),
-    };
-    files.truncate(FILES);
-    files
+        Some("NotebookEdit") => path("notebook_path", Op::Edit),
+        Some("Write") => path("file_path", Op::Create),
+        Some("Edit" | "MultiEdit") => path("file_path", Op::Edit),
+        _ => Vec::new(),
+    }
 }
 
 /// Records what a refused event asked for. The refusal stands whether or not this can be written.
@@ -122,9 +121,10 @@ fn try_record(view: &View, selection: &Selection, event: &Value) -> Result<(), S
         // Another checkout's work.
         return Ok(());
     }
-    let at = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+        .unwrap_or_default();
+    let id = format!("{}-{}", now.as_nanos(), std::process::id());
     let tool = event["tool_name"].as_str().unwrap_or_default();
     let mut lines = String::new();
     for (path, op) in wanted(event) {
@@ -152,7 +152,8 @@ fn try_record(view: &View, selection: &Selection, event: &Value) -> Result<(), S
             _ => "only-edit",
         };
         let attempt = Attempt {
-            at,
+            at: now.as_secs() as i64,
+            event: id.clone(),
             file: file.to_owned(),
             op,
             tool: tool.to_owned(),
@@ -164,118 +165,226 @@ fn try_record(view: &View, selection: &Selection, event: &Value) -> Result<(), S
     if lines.is_empty() {
         return Ok(());
     }
+    let _lock = guard::lock(view)?;
+    if Selection::load(view)?.as_ref() != Some(selection) {
+        return Ok(());
+    }
     let place = location(view)?;
-    if fs::metadata(&place).is_ok_and(|m| m.len() > MOST) {
-        let old = crate::setup::read_managed(&place)?.unwrap_or_default();
-        let from = old.lines().count().saturating_sub(KEPT);
-        let kept: String = old.lines().skip(from).flat_map(|l| [l, "\n"]).collect();
-        crate::oneshot::write_atomically(&place, kept.as_bytes())?;
+    let mut file = crate::setup::open_append(&place)?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut last = *b"\n";
+    if size != 0 {
+        file.seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut last))
+            .map_err(|e| e.to_string())?;
     }
-    // In one write, so that two tools at work at once don't mix their lines.
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&place)
+    if last == *b"\n" && size.saturating_add(lines.len() as u64) <= MOST as u64 {
+        return file.write_all(lines.as_bytes()).map_err(|e| e.to_string());
+    }
+    // A killed writer may leave even a UTF-8 code point unfinished. Recover complete
+    // records from a bounded tail of the same checked file before appending.
+    let start = size.saturating_sub(MOST as u64 + 1);
+    let mut tail = vec![0; (size - start) as usize];
+    file.seek(SeekFrom::Start(start))
+        .and_then(|_| file.read_exact(&mut tail))
         .map_err(|e| e.to_string())?;
-    file.write_all(lines.as_bytes()).map_err(|e| e.to_string())
+    drop(file);
+    let mut rows = tail.split(|&b| b == b'\n');
+    if start > 0 {
+        rows.next();
+    }
+    let complete =
+        rows.filter(|row| !row.is_empty() && serde_json::from_slice::<Attempt>(row).is_ok());
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for row in complete
+        .chain(lines.lines().map(str::as_bytes))
+        .rev()
+        .take(KEPT)
+    {
+        if bytes + row.len() + 1 > MOST {
+            break;
+        }
+        kept.push(row);
+        bytes += row.len() + 1;
+    }
+    let mut compact = Vec::with_capacity(bytes);
+    for row in kept.into_iter().rev() {
+        compact.extend_from_slice(row);
+        compact.push(b'\n');
+    }
+    crate::oneshot::write_atomically(&place, &compact)
 }
 
-fn attempts(view: &View) -> Vec<Attempt> {
-    let text = location(view).and_then(|file| crate::setup::read_managed(&file));
-    text.ok()
-        .flatten()
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+fn log(view: &View) -> Result<Option<Vec<u8>>, String> {
+    crate::setup::read_managed_bytes(&location(view)?)
 }
 
-pub fn forget(view: &View) {
-    if let Ok(file) = location(view) {
-        let _ = fs::remove_file(file);
+// A killed writer can leave a partial UTF-8 sequence. Reject that row
+// without inventing replacement characters in a path or losing its neighbours.
+fn attempts(bytes: &[u8]) -> impl Iterator<Item = (Attempt, usize)> + '_ {
+    let mut end = bytes.len();
+    bytes
+        .split_inclusive(|&b| b == b'\n')
+        .rev()
+        .filter_map(move |row| {
+            let through = end;
+            end -= row.len();
+            let attempt = serde_json::from_str(std::str::from_utf8(row).ok()?).ok()?;
+            Some((attempt, through))
+        })
+}
+
+/// The last complete event, independent of how many rows were dropped during rotation.
+pub fn latest(view: &View) -> Option<String> {
+    let bytes = log(view).ok()??;
+    let (last, through) = attempts(&bytes).next()?;
+    Some(if last.event.is_empty() {
+        // Identical legacy rows count separately. A torn append does not.
+        archmap_infra::evidence::digest(&bytes[..through])
+    } else {
+        last.event
+    })
+}
+
+fn clear(view: &View) -> Result<(), String> {
+    let path = location(view)?;
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let _lock = guard::lock(view)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-/// The refused files since a time, the ones joined to what is allowed apart from the others; `None`: there are none, or
-/// the limit they were refused by no longer holds. What has been allowed since is left out.
-pub fn found(view: &View, since: i64) -> Result<Option<Value>, String> {
-    let attempts = attempts(view);
-    if attempts.is_empty() {
+#[derive(Default)]
+struct Seen {
+    count: usize,
+    at: i64,
+    ops: BTreeSet<Op>,
+    tools: BTreeSet<String>,
+    rule: String,
+}
+
+/// Keep the selection used to check the links. A concurrent change to it invalidates the offer.
+struct Review {
+    selection: Selection,
+    files: BTreeMap<String, Seen>,
+    joined: BTreeMap<String, String>,
+}
+
+fn records(view: &View) -> Result<Option<(Selection, Vec<u8>)>, String> {
+    let Some(bytes) = log(view)? else {
         return Ok(None);
-    }
+    };
     let Ok(Some(selection)) = Selection::load(view) else {
         return Ok(None);
     };
-    #[derive(Default)]
-    struct Seen {
-        count: usize,
-        at: i64,
-        ops: BTreeSet<Op>,
-        tools: BTreeSet<String>,
-        rule: String,
-    }
+    Ok(Some((selection, bytes)))
+}
+
+fn pending<'a>(
+    bytes: &'a [u8],
+    selection: &'a Selection,
+    since: i64,
+) -> impl Iterator<Item = Attempt> + 'a {
+    attempts(bytes)
+        .map(|(a, _)| a)
+        .filter(move |a| a.at >= since && !(a.op == Op::Edit && selection.files.contains(&a.file)))
+}
+
+/// An otherwise empty report needs only an existence check here. Resolve the links once, when building the page.
+pub fn has_pending(view: &View, since: i64) -> bool {
+    records(view)
+        .ok()
+        .flatten()
+        .is_some_and(|(selection, bytes)| pending(&bytes, &selection, since).next().is_some())
+}
+
+fn review(view: &View, since: i64, only: &[String]) -> Result<Option<Review>, String> {
+    let Some((selection, bytes)) = records(view)? else {
+        return Ok(None);
+    };
+    let only: BTreeSet<_> = only.iter().collect();
     let mut files: BTreeMap<String, Seen> = BTreeMap::new();
-    for a in attempts {
-        if a.at < since || a.op == Op::Edit && selection.files.contains(&a.file) {
+    for a in pending(&bytes, &selection, since) {
+        if !only.is_empty() && !only.contains(&a.file) {
             continue;
         }
-        let seen = files.entry(a.file).or_default();
+        let seen = files.entry(a.file).or_insert_with(|| Seen {
+            at: a.at,
+            rule: a.rule,
+            ..Seen::default()
+        });
         seen.count += 1;
-        seen.at = a.at;
         seen.ops.insert(a.op);
         seen.tools.insert(a.tool);
-        seen.rule = a.rule;
     }
     if files.is_empty() {
         return Ok(None);
     }
     let names = files.keys().map(String::as_str).collect();
-    let mut joined = guide::joined(
-        view.doc,
+    let mut joined = guide::joined(view.doc, view.ws, &selection.files, &names);
+    // A missing or unreadable index leaves what the map itself says.
+    let unresolved = names.into_iter().filter(|file| !joined.contains_key(*file));
+    if let Ok(links) = guide::index::connected(
         view.ws,
-        &selection.groups,
+        view.path,
+        view.bytes,
+        view.activity_root,
+        unresolved,
         &selection.files,
-        &names,
-    );
-    for file in names.iter().filter(|f| !Path::new(f).is_absolute()) {
-        if joined.contains_key(*file) {
-            continue;
-        }
-        // A snapshot that no longer fits leaves what the map itself says.
-        let near =
-            guide::index::neighbors(view.ws, view.path, view.bytes, view.activity_root, file);
-        if let Some(by) = near
-            .unwrap_or_default()
-            .intersection(&selection.files)
-            .next()
-        {
-            joined.insert((*file).to_owned(), by.clone());
-        }
+    ) {
+        joined.extend(links);
     }
-    let mut files: Vec<_> = files.into_iter().collect();
+    Ok(Some(Review {
+        selection,
+        files,
+        joined,
+    }))
+}
+
+impl Review {
+    fn can_allow(&self, view: &View, file: &str) -> bool {
+        self.joined.contains_key(file)
+            && self
+                .files
+                .get(file)
+                .is_some_and(|seen| seen.ops.contains(&Op::Edit))
+            && guard::may_unlock(view, file).is_ok()
+    }
+}
+
+/// Bound display work independently from the totals and the files eligible for explicit approval.
+pub fn found(view: &View, since: i64) -> Result<Option<Value>, String> {
+    let Some(review) = review(view, since, &[])? else {
+        return Ok(None);
+    };
+    let count = review.files.len();
+    let mut files: Vec<_> = review.files.iter().collect();
     files.sort_by_key(|(_, seen)| Reverse(seen.at));
     let (mut connected, mut other) = (Vec::new(), Vec::new());
     for (file, seen) in files {
-        let via = joined.get(&file);
-        // Files can only ever be edited under a limit, so nothing else can be offered.
-        let can =
-            via.is_some() && seen.ops.contains(&Op::Edit) && guard::may_unlock(view, &file).is_ok();
-        let row = json!({
-            "file": file, "count": seen.count, "at": seen.at, "ops": seen.ops, "tools": seen.tools,
-            "rule": seen.rule, "via": via, "canAllow": can,
-        });
+        let via = review.joined.get(file);
         let list = if via.is_some() {
             &mut connected
         } else {
             &mut other
         };
+        if list.len() == LISTED {
+            continue;
+        }
+        let row = json!({
+            "file": file, "count": seen.count, "at": seen.at, "ops": seen.ops, "tools": seen.tools,
+            "rule": seen.rule, "via": via, "canAllow": review.can_allow(view, file),
+        });
         list.push(row);
     }
-    let count = connected.len() + other.len();
-    connected.truncate(LISTED);
-    other.truncate(LISTED);
     Ok(Some(
-        json!({"count": count, "connected": connected, "other": other}),
+        json!({"count": count, "connectedCount": review.joined.len(), "connected": connected, "other": other}),
     ))
 }
 
@@ -286,26 +395,29 @@ pub fn run(view: &View, options: Options) -> Result<Value, String> {
         return Err(say("setup-not-in-a-task", &[]));
     }
     if options.clear {
-        forget(view);
+        clear(view)?;
     }
-    if !options.allow.is_empty() {
-        let found = found(view, 0)?;
+    if let Some(first) = options.allow.first() {
+        let missing = || say("blocked-not-offered", &[("file", first)]);
+        if !location(view)?.is_file() {
+            return Err(missing());
+        }
+        // Check just the requested files under the writer lock. Clearing the log or changing the selection
+        // cannot interleave with this approval. Every file must qualify under the original selection.
+        let _lock = guard::lock(view)?;
+        let found = review(view, 0, &options.allow)?.ok_or_else(missing)?;
         for file in &options.allow {
-            let offered = found
-                .iter()
-                .flat_map(|f| f["connected"].as_array())
-                .flatten();
-            if !{ offered }.any(|row| row["file"] == file.as_str() && row["canAllow"] == true) {
+            if !found.can_allow(view, file) {
                 return Err(say("blocked-not-offered", &[("file", file)]));
             }
         }
-        crate::setup::widen(view, &options.allow)?;
+        crate::setup::widen(view, found.selection, &options.allow)?;
     }
     Ok(json!({"allowed": options.allow, "blocked": found(view, 0)?}))
 }
 
 /// The refused edits in plain words, one line for each file, under a heading for each kind.
-pub fn told(blocked: &Value) -> Vec<(&'static str, Vec<String>)> {
+pub fn told(blocked: &Value, limit: usize) -> Vec<(&'static str, Vec<String>, usize)> {
     let line = |row: &Value| {
         let ops: Vec<_> = row["ops"]
             .as_array()
@@ -325,14 +437,20 @@ pub fn told(blocked: &Value) -> Vec<(&'static str, Vec<String>)> {
         }
         said.join("  · ")
     };
+    let count = blocked["count"].as_u64().unwrap_or_default() as usize;
+    let connected = blocked["connectedCount"].as_u64().unwrap_or_default() as usize;
     [
-        ("connected", "viewer-blocked-connected"),
-        ("other", "viewer-blocked-other"),
+        ("connected", "viewer-blocked-connected", connected),
+        (
+            "other",
+            "viewer-blocked-other",
+            count.saturating_sub(connected),
+        ),
     ]
     .into_iter()
-    .filter_map(|(key, title)| {
+    .filter_map(|(key, title, total)| {
         let rows = blocked[key].as_array().filter(|rows| !rows.is_empty())?;
-        Some((title, rows.iter().map(line).collect()))
+        Some((title, rows.iter().take(limit).map(line).collect(), total))
     })
     .collect()
 }

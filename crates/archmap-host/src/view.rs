@@ -179,13 +179,16 @@ fn repo(s: &Session) -> Value {
 // To-do list
 
 /// Stable while the list is reordered or its notes change. Repeated entries are numbered.
-pub fn todo_keys(todos: &[Todo]) -> Vec<String> {
+pub fn todo_keys(todos: &[Todo], project: Option<&Project>) -> Vec<String> {
+    let binding = project.map(|p| (&p.key, p.revision.as_str()));
     let mut seen = HashMap::<String, usize>::new();
     todos
         .iter()
         .map(|todo| {
             let identity = if let Some(map) = &todo.map {
                 json!(["map", map])
+            } else if let Some(id) = &todo.order_id {
+                json!(["order", id])
             } else {
                 json!([
                     todo.step,
@@ -198,13 +201,28 @@ pub fn todo_keys(todos: &[Todo]) -> Vec<String> {
                     )),
                 ])
             };
-            let mut key = format!("{:x}", Sha256::digest(identity.to_string()));
+            let mut key = format!(
+                "{:x}",
+                Sha256::digest(json!([binding, identity]).to_string())
+            );
             key.truncate(16);
             let count = seen.entry(key.clone()).or_default();
             *count += 1;
             format!("{key}-{count}")
         })
         .collect()
+}
+
+/// Text being typed may span a map reload. Handwritten orders retain a
+/// separate project-bound edit key. Deletion, movement and dispatch still
+/// require the current map and selection.
+pub(crate) fn note_key(todo: &Todo, project: &Project) -> Option<String> {
+    let id = todo.order_id.as_ref()?;
+    if todo.legacy_item.as_ref()?.difference.is_some() || id.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(json!([project.key, id]).to_string());
+    Some(format!("note-{digest:x}"))
 }
 
 /// Who would work on an entry. Business items name their role; steps use map ownership.
@@ -229,6 +247,16 @@ fn todo_roles<'a>(p: &'a Project, todo: &'a Todo) -> Vec<&'a str> {
     names
 }
 
+/// The confirmation belongs to the exact checked orders, their sequence
+/// and their project. Editing an unchecked note does not change it.
+pub(crate) fn order_revision(p: &Project, todos: &[Todo]) -> String {
+    let selected: Vec<_> = todos.iter().filter(|item| item.checked).collect();
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(&p.key, &p.revision, selected))
+        .expect("serializing a selection to a digest");
+    format!("{:x}", hash.finalize())
+}
+
 fn todos(s: &Session) -> Value {
     let Some(p) = &s.project else {
         return Value::Null;
@@ -237,8 +265,13 @@ fn todos(s: &Session) -> Value {
     let mut split = BTreeMap::<&str, Vec<&str>>::new();
     let mut unowned = Vec::new();
     let mut items = Vec::new();
-    for (key, todo) in todo_keys(list).into_iter().zip(list) {
-        let roles = todo_roles(p, todo);
+    for (key, todo) in todo_keys(list, Some(p)).into_iter().zip(list) {
+        let problem = p.check_targets(&s.prefs, todo.pending_targets()).err();
+        let roles = if problem.is_some() {
+            vec![]
+        } else {
+            todo_roles(p, todo)
+        };
         if todo.checked {
             if roles.is_empty() {
                 unowned.push(todo.step.as_str());
@@ -249,8 +282,11 @@ fn todos(s: &Session) -> Value {
         }
         let mut item = json!({
             "key": key,
+            "noteKey": note_key(todo, p),
             "step": todo.step,
-            "title": p.details.get(&todo.step).and_then(|d| d["title"].as_str()),
+            "title": problem.as_deref().or_else(|| p.details.get(&todo.step)
+                .and_then(|d| d["title"].as_str().or_else(|| d["name"].as_str()))),
+            "targetProblem": problem,
             "checked": todo.checked,
             "note": todo.note,
             "roles": roles,
@@ -275,6 +311,7 @@ fn todos(s: &Session) -> Value {
     json!({
         "items": items,
         "selected": list.iter().filter(|todo| todo.checked).count(),
+        "revision": order_revision(p, list),
         "split": split
             .iter()
             .map(|(role, steps)| json!({"role": role, "steps": steps}))
@@ -1270,7 +1307,7 @@ mod tests {
             ..Todo::default()
         };
         let mut list = vec![todo("A1"), todo("A2"), todo("A1")];
-        let before = todo_keys(&list);
+        let before = todo_keys(&list, None);
         assert_ne!(
             before[0], before[2],
             "repeated entries stay distinguishable"
@@ -1278,7 +1315,7 @@ mod tests {
         list[1].note = "new note".into();
         list[1].checked = true;
         list.swap(0, 1);
-        let after = todo_keys(&list);
+        let after = todo_keys(&list, None);
         assert_eq!(after[0], before[1]);
         assert_eq!(after[1], before[0]);
     }

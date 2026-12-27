@@ -1146,10 +1146,21 @@ pub fn page_body(content: &impl IsA<gtk::Widget>, width: i32) -> gtk::ScrolledWi
     s.set_vexpand(true);
     s
 }
+/// Keep the expanding column and fixed-width panel in separate cells.
+/// A horizontal box can combine a card grid's unconstrained minimum
+/// height with a smaller natural height measured at its allocated width.
+pub fn panel_grid(main: &impl IsA<gtk::Widget>, gap: u32) -> gtk::Grid {
+    let grid = gtk::Grid::new();
+    grid.set_column_spacing(gap);
+    grid.set_row_spacing(gap);
+    grid.attach(main, 0, 0, 1, 1);
+    grid
+}
+
 /// A page whose side panel stands beside the rest, or below it when the page is narrower than `least`.
 pub fn beside(
     all: &impl IsA<gtk::Widget>,
-    both: &gtk::Box,
+    both: &gtk::Grid,
     side: &impl IsA<gtk::Widget>,
     panel: i32,
     width: i32,
@@ -1162,7 +1173,11 @@ pub fn beside(
     held.set_valign(Align::Start);
     held.set_hexpand(false);
     side.set_size_request(panel, -1);
-    both.append(&held);
+    both.attach(&held, 1, 0, 1, 1);
+    let cell = both
+        .layout_manager()
+        .expect("grid layout")
+        .layout_child(&held);
     let bin = adw::BreakpointBin::new();
     bin.set_size_request(320, 200);
     bin.set_child(Some(&page_body(all, width)));
@@ -1171,7 +1186,8 @@ pub fn beside(
         least,
         adw::LengthUnit::Px,
     ));
-    narrow.add_setter(both, "orientation", Some(&Orientation::Vertical.to_value()));
+    narrow.add_setter(&cell, "row", Some(&1i32.to_value()));
+    narrow.add_setter(&cell, "column", Some(&0i32.to_value()));
     narrow.add_setter(&held, "maximum-size", Some(&4000i32.to_value()));
     bin.add_breakpoint(narrow);
     bin

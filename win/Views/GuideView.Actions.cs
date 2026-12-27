@@ -136,19 +136,8 @@ public sealed partial class GuideView
                 project != map || guide != data || BoundProject() == null) return false;
             topics.Add(options[pick.SelectedIndex]);
         }
-        var chat = shell.Host.Get<ChatState>("chat");
-        if (chat == null || chat.Live != null || chat.FeedbackTo != null || chat.Files.Count > 0 || shell.HasChatDraft || chat.Draft.Length > 0)
-        {
-            shell.OpenChat();
-            shell.ShowMessage(Tr.T("guide-keep-draft"));
-            return false;
-        }
         var ids = topics.SelectMany(i => data.Groups[i].Ids).Distinct().ToList();
         if (ids.Count == 0) return false;
-        shell.Select(ids);
-        await shell.AskAbout("Ask");
-        if (project != map || guide != data || shell.Host.Get<ChatState>("chat") is not { Mode: "Ask", Live: null } state
-            || state.Draft.Length > 0 || shell.HasChatDraft || state.Files.Count != 0 || !ids.ToHashSet().SetEquals(state.Steps)) return false;
         var names = string.Join(Tr.T("list-sep"), topics.Select(data.Name));
         var selected = topics.ToHashSet();
         var routes = topics.SelectMany(i => data.Groups[i].Routes).Take(8)
@@ -156,6 +145,7 @@ public sealed partial class GuideView
         var evidence = data.Links.Where(l => selected.Contains(l.From) || selected.Contains(l.To)).Take(12)
             .Select(l => $"{data.Name(l.From)} → {data.Name(l.To)} {l.Label}" + (l.Line > 0 ? $" ({l.File}:{l.Line})" : ""));
         // The user sees the prompt, outgoing context, model and effort before sending anything.
-        return await shell.Ask("chatDraft", new { text = Tr.T("guide-prompt", ("names", names)) + "\n" + string.Join("\n", routes.Concat(evidence)) });
+        var text = Tr.T("guide-prompt", ("names", names)) + "\n" + string.Join("\n", routes.Concat(evidence));
+        return await shell.PrepareQuestion(map, map.SortIds(ids), text);
     }
 }

@@ -1,4 +1,7 @@
-use archmap_infra::{git, worktree::Worktree};
+use archmap_infra::{
+    git,
+    worktree::{Worktree, EXTERNAL_MAP},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,6 +56,9 @@ pub(super) fn files(w: &Worktree) -> Result<BTreeMap<String, String>, String> {
                         .map_err(|e| e.to_string())?
                         .starts_with(&w.repo) =>
             {
+                if git::executable(&m) {
+                    identity.push_str(";executable");
+                }
                 identity.push_str(&git::digest_file(&abs)?);
             }
             Ok(_) => return Err(format!("Unsupported entry outside scope: {path}")),
@@ -61,7 +67,13 @@ pub(super) fn files(w: &Worktree) -> Result<BTreeMap<String, String>, String> {
         }
     }
     if !w.map.starts_with(&w.repo) {
-        state.insert("@external-map".into(), git::digest_file(&w.map)?);
+        // Preserve both identities when the repository already tracks this
+        // name. Keep the old digest format for non-colliding checkpoints.
+        let identity = state.entry(EXTERNAL_MAP.into()).or_default();
+        if !identity.is_empty() {
+            identity.push_str(";external:");
+        }
+        identity.push_str(&git::digest_file(&w.map)?);
     }
     Ok(state)
 }
@@ -95,12 +107,7 @@ pub(super) fn check(w: &Worktree) -> Result<(), String> {
             return Err("Branch or baseline changed since dispatch".into());
         }
     }
-    if !git::run(
-        &w.main,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?
-    .is_empty()
-    {
+    if !git::is_clean(&w.main)? {
         return Err("Original checkout changed; task work retained".into());
     }
     Ok(())

@@ -309,6 +309,7 @@ changes-title = Cambios
 changes-reading = Leyendo el código
 changes-reading-said = Una vez leído, los cambios aún sin commit de este repositorio aparecen aquí por paso. Un repositorio grande tarda unas decenas de segundos.
 changes-unseen = Ahora no se pueden ver los cambios
+drill-changes-incomplete = Puede que falten algunos cambios. Coevon volverá a intentarlo automáticamente.
 changes-none = Aún no hay cambios
 changes-none-said = Cuando tú o cualquier agente (Claude Code, Codex, Cursor…) modificáis código en este repositorio sin hacer un commit, aparece aquí en segundos y el paso se marca como cambiado en el mapa.
 changes-sub = { $files ->
@@ -2825,6 +2826,10 @@ pmaps-can-t-save-map = No se puede guardar el borrador del mapa
 
 ## Repo group (service)
 rgroup-repository-set-map-only = Este repositorio está configurado como solo mapa: su código no se lee, así que no se puede ver aquí. Desmarca «Solo mapa» en el grupo de repositorios.
+rgroup-system-stale = El grupo o un mapa cambió durante la creación del mapa del sistema. Vuelve a generarlo.
+rgroup-empty-member = Todos los repositorios del grupo deben tener un nombre.
+rgroup-changed = El grupo de repositorios cambió en otro lugar. Vuelve a abrir la ventana e inténtalo de nuevo.
+rgroup-already-here = Este repositorio ya está aquí o está ocupado.
 rgroup-repo-group-couldn-t = No se pudo guardar el grupo de repositorios: { $e }
 rgroup-repo-group-file-couldn = No se pudo guardar el archivo del grupo de repositorios: { $e }
 rgroup-repo-group-file-can = No se puede leer este archivo de grupo de repositorios: { $e }
@@ -2907,6 +2912,13 @@ hsession-older-project-preferences-couldn = No se pudieron leer las preferencias
 hsession-project-preferences-couldn-t = No se pudieron leer las preferencias del proyecto: { $e }
 hsession-map-activity-waiting-for = No se puede leer la actividad del mapa que espera revisión: { $e }
 hsession-recent-projects-couldn-t = No se pudieron guardar los proyectos recientes: { $e }
+window-state-unsaved = Este mapa tiene cambios sin guardar
+window-state-conflict = Otra ventana modificó la misma orden o comando de prueba. Se conservó la versión guardada. Cancele para copiar primero sus cambios.
+window-state-unavailable = No se pudo guardar la configuración de la ventana de este mapa. Compruebe el acceso al archivo o cancele para copiar sus cambios.
+window-state-discard = Descartar cambios sin guardar
+hsession-orders-changed = Las tareas seleccionadas han cambiado. Revisa la lista actualizada antes de continuar.
+hsession-uncertain-target = Cambió la ubicación del código de { $id }. Guarda tus notas, quita la referencia anterior y vuelve a seleccionar el destino.
+hsession-preferences-conflict = Otra ventana cambió los mismos datos. Copia los cambios que quieras conservar. Vuelve a abrir el mapa actual para descartar los cambios sin guardar.
 hsession-project-preferences-couldn-t-2 = No se pudieron guardar las preferencias del proyecto: { $e }
 hsession-task-can-t-be = No se encuentra esta tarea; actualiza la lista de tareas.
 hsession-project-s-tasks-couldn = No se pudieron leer las tareas del proyecto; actualiza y vuelve a intentarlo
@@ -2952,6 +2964,7 @@ next-can-be-reviewed-once = Se puede revisar cuando todas las fases hayan entreg
 
 ## Service: map_updates
 map-updates-map-update-agent-handed = La actualización del mapa que entregó el agente contiene algo que la aplicación no puede leer. Pide al agente que ejecute la comprobación y corrija hasta que pase, y que luego la entregue.
+map-updates-changed = El mapa o la actualización propuesta ha cambiado. Vuelve a revisar el contenido.
 map-updates-no-map-update-waiting = Ninguna actualización del mapa espera revisión
 map-updates-after-accepting-map-check = Tras aceptarla, la comprobación del mapa falla: { $first }
 map-updates-map-update-agent-handed-2 = La actualización del mapa que entregó el agente no es JSON completo; hay un error cerca de la línea { $line }. Pide al agente que lo corrija y que luego la entregue.
@@ -3292,7 +3305,7 @@ integration-external-map-s-review = La revisión del mapa externo ha caducado
 integration-task-branch-has-moved = La rama de la tarea se ha apartado de la línea base congelada
 integration-worktree-changed-before-committing = El worktree cambió antes de hacer el commit
 integration-files-changed-after-staging = Los archivos cambiaron después de prepararlos; vuelve a revisarlos
-integration-commit-hook-changed-content = Un hook de commit cambió el contenido; hay que volver a revisarlo
+integration-commit-hook-changed-content = El contenido o el historial del commit difiere de lo revisado. Vuelve a revisarlo antes de fusionar.
 integration-committed-but-task-worktree = Commit creado, pero el worktree de la tarea aún tiene cambios
 integration-git-checkout-filter-would = Un filtro de checkout de Git cambiaría el contenido revisado de { $file }; vuelve a revisarlo en la forma de la copia de trabajo de destino
 integration-target-workspace-s-file = Hay que volver a comprobar el contenido de los archivos del espacio de trabajo de destino. { $path }
@@ -3732,8 +3745,9 @@ evidence-decision-record-can-t = No se encuentra el registro de decisión
 
 ## Library: worktree
 worktree-dispatch-needs-clean-git = La asignación necesita un espacio de trabajo Git limpio; haz un commit o guarda los cambios con stash primero.
-worktree-git-merge-or-rebase = Aún hay una fusión o un rebase de Git en curso
+worktree-git-operation-in-progress = Hay una operación de Git en curso ({ $state }). Consulta git status antes de continuar.
 worktree-needs-root-folder-git = Necesita la carpeta raíz de un espacio de trabajo Git
+worktree-external-name-collision = El archivo modificado @external-map del repositorio coincide con el marcador del mapa externo. Mantén ese archivo sin cambios en esta tarea.
 worktree-map-isn-t-committed = El mapa no está incluido en un commit de Git
 worktree-task-folder-must-be = La carpeta de la tarea debe estar fuera del espacio de trabajo
 worktree-map-path-has-no = La ruta del mapa no tiene nombre de archivo
@@ -4747,6 +4761,7 @@ viewer-report-scope-out = { $count ->
 }
 viewer-report-scope-none = No se fijó ningún límite, así que no se puede juzgar. Añada --allow con un archivo o carpeta.
 viewer-report-scope-stale = El límite guardado ya no coincide con el mapa, así que no se puede juzgar. Elija de nuevo las funciones permitidas.
+viewer-report-split-index = La versión preparada de estos archivos difiere de la copia de trabajo. Las pruebas usan la copia de trabajo. Revise los cambios preparados antes de confirmar.
 viewer-report-test = ¿Pasó la prueba?
 viewer-report-test-none = No se ejecutó ninguna prueba, así que nada demuestra que funcione. Añada --test "su comando de prueba".
 viewer-report-test-ok = Pasó: { $command } ({ $seconds } s)
@@ -4782,6 +4797,7 @@ finish-files = { $count ->
 }
 finish-test = Su prueba: { $result }
 finish-no-test = No se ejecutó ninguna prueba.
+finish-during-test = Estos archivos cambiaron durante la prueba. Los cambios que sigan presentes se revisarán en la próxima parada.
 finish-page = Informe completo: { $path }
 finish-failed = Coevon no pudo escribir el informe: { $problem }
 finish-too-long = tardó demasiado en este proyecto. Ejecute coevon report usted mismo.

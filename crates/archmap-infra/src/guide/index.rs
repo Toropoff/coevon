@@ -38,7 +38,13 @@ pub fn local_file(
 ) -> Result<PathBuf, String> {
     if !matches!(
         name,
-        INDEX_FILE | "selection.json" | "blocked.jsonl" | "finish.json" | "finish-state.json"
+        INDEX_FILE
+            | "selection.json"
+            | "selection.lock"
+            | "blocked.jsonl"
+            | "finish.json"
+            | "finish.lock"
+            | "finish-state.json"
     ) {
         return Err("invalid local file".into());
     }
@@ -338,6 +344,14 @@ impl Reader<'_> {
     // Verify a bounded batch in parallel for popular helpers. The SQLite
     // snapshot stays on this thread. Only plain file reads go to workers.
     pub fn verify<'a>(&mut self, files: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        self.verify_up_to(files, MAX_CHECKS)
+    }
+
+    fn verify_up_to<'a>(
+        &mut self,
+        files: impl IntoIterator<Item = &'a str>,
+        limit: usize,
+    ) -> Result<(), String> {
         let mut pending = BTreeMap::new();
         let mut statement = self
             .db
@@ -347,7 +361,7 @@ impl Reader<'_> {
             if self.checked.contains_key(file) || pending.contains_key(file) {
                 continue;
             }
-            if self.checked.len() + pending.len() >= MAX_CHECKS {
+            if self.checked.len() + pending.len() >= limit {
                 self.result.partial = true;
                 break;
             }
@@ -562,32 +576,58 @@ pub fn lookup<'a>(
     Ok(Some(reader))
 }
 
-/// The files the snapshot joins directly to `file`: one uses what the other alone defines, or a page, a request or a
-/// component leads from one to the other. Empty when there is no snapshot of this map.
-pub fn neighbors(
+/// A current allowed neighbor for each refused file, all from one read transaction. The map revision alone
+/// cannot establish that a call still exists. Check both endpoints before offering a wider edit scope.
+pub fn connected<'a>(
     ws: &Workspace,
     map: &Path,
     bytes: &[u8],
     root: Option<&Path>,
-    file: &str,
-) -> Result<BTreeSet<String>, String> {
-    let Some(reader) = lookup(ws, map, bytes, root, &BTreeSet::new(), None, 0)? else {
-        return Ok(BTreeSet::new());
+    files: impl Iterator<Item = &'a str>,
+    allowed: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let mut files = files.filter(|f| supported(f)).peekable();
+    if files.peek().is_none() {
+        return Ok(out);
+    }
+    let Some(mut reader) = lookup(ws, map, bytes, root, &BTreeSet::new(), None, 0)? else {
+        return Ok(out);
     };
-    let mut query = reader
-        .db
-        .prepare(
-            "SELECT dst FROM link WHERE src=?1 UNION SELECT src FROM link WHERE dst=?1
+    const NEIGHBORS: &str =
+        "SELECT dst FROM link WHERE src=?1 UNION SELECT src FROM link WHERE dst=?1
             UNION SELECT d.path FROM site r JOIN site d ON d.symbol=r.symbol AND d.kind='def'
                 WHERE r.path=?1 AND r.kind='ref?'
                 AND (SELECT count(*) FROM site x WHERE x.symbol=r.symbol AND x.kind='def')=1
             UNION SELECT r.path FROM site d JOIN site r ON r.symbol=d.symbol AND r.kind='ref?'
                 WHERE d.path=?1 AND d.kind='def'
-                AND (SELECT count(*) FROM site x WHERE x.symbol=d.symbol AND x.kind='def')=1",
-        )
-        .map_err(err)?;
-    let found = query.query_map([file], |row| row.get(0)).map_err(err)?;
-    let mut found: BTreeSet<String> = found.collect::<Result<_, _>>().map_err(err)?;
-    found.remove(file);
-    Ok(found)
+                AND (SELECT count(*) FROM site x WHERE x.symbol=d.symbol AND x.kind='def')=1
+            ORDER BY 1";
+    for file in files {
+        let mut query = reader.db.prepare_cached(NEIGHBORS).map_err(err)?;
+        let mut candidates = Vec::new();
+        for row in query
+            .query_map([file], |row| row.get::<_, String>(0))
+            .map_err(err)?
+        {
+            let by = row.map_err(err)?;
+            if by != file && allowed.contains(&by) {
+                candidates.push(by);
+            }
+        }
+        drop(query);
+        for by in candidates {
+            // This report spans many more files than one page of hints. Reuse every verification across the
+            // entire (size-limited) snapshot, including failed checks on common callers.
+            reader.verify_up_to([file, by.as_str()], MAX_FILES)?;
+            if !reader.current(file) {
+                break;
+            }
+            if reader.current(&by) {
+                out.insert(file.to_owned(), by);
+                break;
+            }
+        }
+    }
+    Ok(out)
 }

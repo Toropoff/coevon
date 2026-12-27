@@ -2,6 +2,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -134,6 +135,69 @@ class HashTests(unittest.TestCase):
             self.assertEqual((edge["evidence"], edge["certainty"], edge["legacy"], edge["at"]),
                              ("adapter", "inferred", False, modern["at"]))
         self.assertTrue(next(e for e in edges if e["target"] == "bus")["legacy"])
+
+    def test_trace_keeps_both_arrival_states_but_only_the_shortest_distance(self):
+        edges = [
+            dict(source="start", target="X", kind="uses"),
+            dict(source="start", target="Y", kind="uses"),
+            dict(source="X", target="Y", kind="via"),
+            dict(source="X", target="caller", kind="uses", trace_only=True),
+        ]
+        self.assertEqual(archmap.trace(edges, "start"), {"X": 1, "Y": 1, "caller": 3})
+        self.assertEqual(archmap.trace(edges[1:], "start"), {"Y": 1, "X": 2, "caller": 3})
+        bridges = [dict(source="S", target="X", kind="via"), dict(source="X", target="Z", kind="via")]
+        self.assertEqual(archmap.trace(bridges, "S", "both"), {"X": 1})
+        bridges.extend([dict(source="S", target="Y", kind="link"), dict(source="Y", target="X", kind="uses")])
+        self.assertEqual(archmap.trace(bridges, "S"), {"X": 1, "Y": 1, "Z": 3})
+
+    def test_a_system_map_does_not_join_unrelated_repositories(self):
+        data = {"main_per_system": True,
+                "stages": [{"id": name, "main": True, "system": name, "nodes": [{"id": name + "1"}]}
+                           for name in ("web", "api")]}
+        self.assertEqual(archmap.graph_edges(data, {}), [])
+        data["main_per_system"] = False
+        self.assertEqual(archmap.trace(archmap.graph_edges(data, {}), "web1"), {"api1": 1})
+
+    def test_page_slots_in_a_project_name_are_plain_text(self):
+        name = "/*__ARCH_DATA__*/ <测试> & __ARCH_TITLE__"
+        data = {"project": name, "stages": [], "repo": "fixture",
+                "note": "<!-- <script> </script> -->"}
+        page = archmap.render_html(Path("map.json"), data, {})
+        self.assertIn("<title>/*__ARCH_DATA__*/ &lt;测试&gt; &amp; __ARCH_TITLE__ 架构地图</title>", page)
+        raw = page.split('id="arch-data">', 1)[1].split("</script>", 1)[0]
+        self.assertNotIn("<", raw)
+        self.assertEqual(json.loads(raw)["project"], name)
+        self.assertEqual(json.loads(raw)["note"], data["note"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is needed to execute the offline viewer code")
+    def test_both_offline_viewers_match_shortest_traces_for_a_selection(self):
+        edges = [
+            dict(source="S", target="X", kind="uses"),
+            dict(source="S", target="Y", kind="uses"),
+            dict(source="X", target="Y", kind="via"),
+            dict(source="X", target="caller", kind="uses", trace_only=True),
+            dict(source="caller", target="S", kind="loop"),
+            dict(source="caller", target="end", kind="link"),
+            dict(source="end", target="constructor", kind="link"),
+        ]
+        cases = [(starts, direction) for starts in [["S"], ["S", "caller"], ["end", "Y"], []]
+                 for direction in ["up", "down", "both"]]
+        expected = []
+        for starts, direction in cases:
+            distance = {}
+            for start in starts:
+                for node, hops in archmap.trace(edges, start, direction).items():
+                    if node not in starts:
+                        distance[node] = min(distance.get(node, hops), hops)
+            expected.append(distance)
+        for name in ("viewer.html", "viewer-v31.html"):
+            source = (SCRIPTS.parent / "assets" / name).read_text(encoding="utf8")
+            graph = source[source.index("const FWD ="):source.index("// -----", source.index("function trace("))]
+            script = (f"const EDGES = {json.dumps(edges)};\n{graph}\n"
+                      f"const cases = {json.dumps(cases)};\n"
+                      "console.log(JSON.stringify(cases.map(([ids, dir]) => Object.fromEntries(trace(ids, dir)))));")
+            actual = subprocess.check_output(["node", "-"], input=script, encoding="utf8")
+            self.assertEqual(json.loads(actual), expected, name)
 
     def test_path_rejection(self):
         for name in ("../f", "C:/x", "/etc", "a\\b", "D:foo"):

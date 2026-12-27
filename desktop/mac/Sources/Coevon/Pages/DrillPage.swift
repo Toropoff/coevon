@@ -101,6 +101,17 @@ import CoevonCore
         open(["kind": "function", "file": .string(file), "name": .string(name), "line": .int(line)])
     }
     private func send() {
+        // Keep the inspector and its order on the step being shown.
+        if let d = app.data, let place = path.last {
+            let id = place.text("id")
+            let selection: [String]?
+            switch place.text("kind") {
+            case "step" where d.isStep(id), "module" where d.isModule(id): selection = [id]
+            case "stage": selection = d.stage(id)?.nodes.map(\.id)
+            default: selection = nil
+            }
+            if let selection, selection != app.sel { app.select(selection) }
+        }
         if path.isEmpty { after(30) { app.pages.graph.focus() } }
         app.send("drill", ["path": JSON(path)])
         app.refresh()
@@ -127,6 +138,8 @@ import CoevonCore
         showPath()
         if raw["layer"].object != nil {
             render(raw["layer"])
+            let warning = raw.text("changesProblem")
+            if !warning.isEmpty { legend.text = warning + "\n" + scene.legend }
             summary = scene.summary + (raw.text("state") == "reading" ? tr("drill-reading-code-again") : "")
         } else {
             showState(raw)
@@ -246,21 +259,8 @@ import CoevonCore
     private func steps(_ f: JSON) -> [String] { app.data.map { Drill.steps(of: f, path: path, $0) } ?? [] }
 
     func ask(about f: JSON) async {
-        guard app.data != nil else { return }
-        if app.host.chat?.live != nil {
-            app.message(tr("drillin-reply-being-written-ask"))
-            return app.openChat()
-        }
-        let steps = steps(f)
-        if steps.isEmpty {
-            app.openChat("Ask")
-        } else {
-            app.select(steps)
-            await app.ask(about: "Ask")
-        }
-        await app.ask("chatContext", ["addFile": f["file"]])
-        await app.ask("chatDraft", ["text": .string(Drill.about(f))])
-        app.pages.chat.focusInput()
+        guard let d = app.data else { return }
+        _ = await app.focusChat(d, mode: "Ask", steps: steps(f), text: Drill.about(f), file: f["file"].word)
     }
     func copyBrief(_ layer: JSON) {
         let f = layer["function"]

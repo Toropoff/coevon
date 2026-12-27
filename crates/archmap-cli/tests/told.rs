@@ -228,6 +228,43 @@ fn a_report_says_what_changed_and_whether_it_kept_to_the_allowed_files() {
 }
 
 #[test]
+fn a_report_compares_only_with_the_requested_commit() {
+    let shop = Shop::new();
+    fs::write(shop.repo.join("orders.py"), "intermediate").unwrap();
+    shop.git(&["commit", "-qam", "intermediate"]);
+    fs::write(shop.repo.join("orders.py"), ORDERS).unwrap();
+    let args = ["report", "--strict", "--since", "HEAD~1", "--allow", "web"];
+    assert!(shop.json(&args)["report"].is_null());
+    fs::write(shop.repo.join("web/new.js"), "new").unwrap();
+    let report = &shop.json(&args)["report"];
+    assert_eq!(report["count"], 1, "{report}");
+    assert_eq!(report["files"][0]["file"], "web/new.js");
+    assert_eq!(report["files"][0]["state"], "new");
+}
+
+#[test]
+fn a_failed_explicit_test_stops_a_strict_report_even_on_a_clean_checkout() {
+    let shop = Shop::new();
+    let out = shop
+        .coevon(None)
+        .args([
+            "report",
+            "--strict",
+            "--test",
+            "git no-such-command",
+            "--no-open",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["report"]["test"]["passed"], false);
+    assert_eq!(result["report"]["verdict"], "stop");
+    assert_eq!(result["report"]["count"], 0);
+}
+
+#[test]
 fn a_report_runs_the_persons_test_and_strict_ends_with_an_error() {
     let shop = Shop::new();
     fs::write(shop.repo.join("web/page.js"), "export const a = 1;\n").unwrap();

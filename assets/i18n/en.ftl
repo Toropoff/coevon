@@ -309,6 +309,7 @@ changes-title = Changes
 changes-reading = Reading the code
 changes-reading-said = Once it's read, the changes not yet committed in this repository are listed here by step. A large repository takes a few tens of seconds.
 changes-unseen = Changes can't be seen right now
+drill-changes-incomplete = Some changes may be missing. Coevon will retry automatically.
 changes-none = No changes yet
 changes-none-said = When you or any agent (Claude Code, Codex, Cursor…) changes code in this repository without committing, it shows up here within seconds, and the step on the map is marked as changed.
 changes-sub = { $files ->
@@ -2826,6 +2827,10 @@ pmaps-can-t-save-map = Can't save the map draft
 
 ## Repo group (service)
 rgroup-repository-set-map-only = This repository is set to map only: its code isn't read, so it can't be seen here. Clear "Map only" in the repo group.
+rgroup-system-stale = The group or a map changed while the system map was being built. Build it again.
+rgroup-empty-member = Every repository in the group needs a name.
+rgroup-changed = The repo group changed elsewhere. Reopen the window and try again.
+rgroup-already-here = This repository is already here or busy.
 rgroup-repo-group-couldn-t = The repo group couldn't be saved: { $e }
 rgroup-repo-group-file-couldn = The repo group file couldn't be saved: { $e }
 rgroup-repo-group-file-can = This repo group file can't be read: { $e }
@@ -2908,6 +2913,13 @@ hsession-older-project-preferences-couldn = The older project preferences couldn
 hsession-project-preferences-couldn-t = The project preferences couldn't be read: { $e }
 hsession-map-activity-waiting-for = The map activity waiting for review can't be read: { $e }
 hsession-recent-projects-couldn-t = The recent projects couldn't be saved: { $e }
+window-state-unsaved = This map has unsaved changes
+window-state-conflict = Another window changed the same order or test command. The saved version is intact. Cancel to copy your edits first.
+window-state-unavailable = The window settings for this map could not be saved. Check file access or cancel to copy your edits first.
+window-state-discard = Discard unsaved changes
+hsession-orders-changed = The selected to-do items changed. Check the updated list before continuing.
+hsession-uncertain-target = The original code location for { $id } changed. Keep your notes, remove the old reference and select the target again.
+hsession-preferences-conflict = Another window changed the same data. Copy any edits you want to keep. Reopen the current map to discard unsaved changes.
 hsession-project-preferences-couldn-t-2 = The project preferences couldn't be saved: { $e }
 hsession-task-can-t-be = This task can't be found; refresh the task list.
 hsession-project-s-tasks-couldn = The project's tasks couldn't be read; refresh and try again
@@ -2953,6 +2965,7 @@ next-can-be-reviewed-once = It can be reviewed once every phase has delivered
 
 ## Service: map_updates
 map-updates-map-update-agent-handed = The map update the agent handed in contains something the application can't read. Have the agent run the check and fix it until it passes, then hand it in.
+map-updates-changed = The map or the proposed update has changed. Review it again.
 map-updates-no-map-update-waiting = No map update is waiting for review
 map-updates-after-accepting-map-check = After accepting, the map check fails: { $first }
 map-updates-map-update-agent-handed-2 = The map update the agent handed in isn't complete JSON; there's an error near line { $line }. Have the agent fix it, then hand it in.
@@ -3284,7 +3297,7 @@ integration-external-map-s-review = The external map's review has expired
 integration-task-branch-has-moved = The task branch has moved off the frozen baseline
 integration-worktree-changed-before-committing = The worktree changed before committing
 integration-files-changed-after-staging = Files changed after staging; review again
-integration-commit-hook-changed-content = A commit hook changed the content; it needs reviewing again
+integration-commit-hook-changed-content = The commit content or history differs from what was reviewed. Review again before merging.
 integration-committed-but-task-worktree = Committed, but the task worktree still has changes
 integration-git-checkout-filter-would = A Git checkout filter would change { $file }'s reviewed content; review it again in the target checkout's form
 integration-target-workspace-s-file = The target workspace's file content needs checking again. { $path }
@@ -3724,8 +3737,9 @@ evidence-decision-record-can-t = The decision record can't be found
 
 ## Library: worktree
 worktree-dispatch-needs-clean-git = Dispatch needs a clean Git workspace; commit or stash first.
-worktree-git-merge-or-rebase = A Git merge or rebase is still in progress
+worktree-git-operation-in-progress = A Git operation is still in progress ({ $state }). Check git status before continuing.
 worktree-needs-root-folder-git = Needs the root folder of a Git workspace
+worktree-external-name-collision = A changed repository file named @external-map conflicts with the external map. Keep that file unchanged in this task.
 worktree-map-isn-t-committed = The map isn't committed
 worktree-task-folder-must-be = The task folder must be outside the workspace
 worktree-map-path-has-no = The map path has no file name
@@ -4739,6 +4753,7 @@ viewer-report-scope-out = { $count ->
 }
 viewer-report-scope-none = No limit was set, so this can’t be judged. Add --allow with a file or folder to set one.
 viewer-report-scope-stale = The saved limit no longer matches the map, so this can’t be judged. Choose the allowed features again.
+viewer-report-split-index = The staged and working versions of these files differ. Tests run on the working copies. Review the staged changes before committing.
 viewer-report-test = Did the test pass?
 viewer-report-test-none = No test was run, so nothing here shows that it works. Add --test "your test command" to run one.
 viewer-report-test-ok = Passed: { $command } ({ $seconds } s)
@@ -4774,6 +4789,7 @@ finish-files = { $count ->
 }
 finish-test = Your test: { $result }
 finish-no-test = No test was run.
+finish-during-test = These files changed during the test. Any changes still present will be reviewed at the next Stop.
 finish-page = Full report: { $path }
 finish-failed = Coevon could not write the change report: { $problem }
 finish-too-long = it took too long for this project. Run coevon report yourself.

@@ -3,7 +3,7 @@ use archmap_infra::i18n::say;
 
 pub const MAP_CHECK: &str = "地图核对";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MapKind {
     Draft,

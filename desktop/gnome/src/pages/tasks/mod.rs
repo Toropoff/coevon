@@ -22,7 +22,7 @@ use crate::ui::tags::Tag;
 use crate::{col, row, tr, version, wrap};
 use adw::prelude::*;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -44,6 +44,8 @@ pub struct Tasks {
     picked: RefCell<Option<String>>,
     wanted: RefCell<Option<(String, String)>>,
     subject: RefCell<String>,
+    opening: RefCell<Option<String>>,
+    selection: Cell<u64>,
     /// What the person has written and not sent, by where they wrote it.
     reasons: RefCell<HashMap<String, String>>,
     verdicts: RefCell<HashMap<String, (Option<String>, String)>>,
@@ -152,6 +154,8 @@ impl Tasks {
             picked: Default::default(),
             wanted: Default::default(),
             subject: Default::default(),
+            opening: Default::default(),
+            selection: Cell::new(0),
             reasons: Default::default(),
             verdicts: Default::default(),
             marked: Default::default(),
@@ -164,15 +168,24 @@ impl Tasks {
     }
     /// Reads the tasks again, and opens the one under way when none is open.
     pub fn opened(&self) {
-        go(async {
+        let selection = self.selection.get();
+        go(async move {
             let a = app();
+            let page = &a.pages().tasks;
+            if page.opening.borrow().is_some() || page.selection.get() != selection {
+                return;
+            }
+            let key = a.data().map(|d| d.state_key());
             let same = a.project().zip(a.data()).is_some_and(|(p, d)| {
                 crate::model::same_path(&p.map, &d.path)
                     && crate::model::same_path(&p.repo, d.repo())
             });
             if !same
                 || !a.ask("refreshTasks", Value::Null).await
-                || with(|t| t.split.is_collapsed())
+                || a.view.get() != "tasks"
+                || a.data().map(|d| d.state_key()) != key
+                || page.selection.get() != selection
+                || page.split.is_collapsed()
                 || now().is_some()
             {
                 return;
@@ -183,7 +196,35 @@ impl Tasks {
                     .find(|c| matches!(c.group.as_str(), "running" | "waiting"))
             });
             if let Some(c) = first {
-                a.ask("openTask", json!({ "id": c.id })).await;
+                page.open(&c.id);
+            }
+        });
+    }
+    /// Hide the old task's actions until the last selection is acknowledged.
+    /// Clicking back to the displayed task can also supersede a pending open.
+    pub fn open(&self, id: &str) {
+        self.split.set_show_content(true);
+        if self.opening.borrow().as_deref() == Some(id) {
+            return;
+        }
+        let revision = self.selection.get().wrapping_add(1);
+        self.selection.set(revision);
+        if self.opening.borrow().is_none() && now().is_some_and(|t| t.id == id) {
+            return;
+        }
+        let id = id.to_owned();
+        self.opening.replace(Some(id.clone()));
+        self.refresh();
+        go(async move {
+            let a = app();
+            let page = &a.pages().tasks;
+            if page.selection.get() != revision {
+                return;
+            }
+            a.ask("openTask", json!({ "id": id })).await;
+            if page.selection.get() == revision {
+                page.opening.take();
+                page.refresh();
             }
         });
     }
@@ -215,6 +256,16 @@ impl Tasks {
     pub fn refresh(&self) {
         let a = app();
         let (all, task) = (a.host.get::<TasksState>("tasks").unwrap_or_default(), now());
+        if let Some(id) = self.opening.borrow().as_deref() {
+            self.show_list(&all, Some(id));
+            self.body.set_visible_child_name("none");
+            let text = tr!("tasks-reading");
+            return self
+                .none
+                .show(vec![item("opening", version!(text), move || {
+                    kit::hint(&text).upcast()
+                })]);
+        }
         self.show_list(&all, task.as_ref().map(|t| t.id.as_str()));
         let Some(t) = task else {
             self.subject.borrow_mut().clear();
@@ -622,11 +673,10 @@ fn task_card(
     let id = c.id.clone();
     b.connect_clicked(move |_| {
         let a = app();
-        with(|t| t.split.set_show_content(true));
         if let Some((w, _)) = &waits {
             a.open_decision(w);
-        } else if now().is_none_or(|t| t.id != id) {
-            a.send("openTask", json!({ "id": id }));
+        } else {
+            a.pages().tasks.open(&id);
         }
     });
     if news {
@@ -683,7 +733,7 @@ fn head(t: &TaskState, narrow: bool) -> gtk::Widget {
             kit::item(
                 "dialog-question-symbolic",
                 tr!("tasks-task-questions-map-proposals"),
-                || super::activity::show_task(),
+                super::activity::show_task,
             ),
         ];
         if t.legacy {

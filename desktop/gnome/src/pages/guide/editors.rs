@@ -202,14 +202,14 @@ async fn offer(d: &Rc<MapData>) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let mut args = args![
+    let mut args = Vec::from(args![
         "--repo",
         d.repo(),
         "init",
         "--agents",
         "--expected",
         d.doc.revision.as_str()
-    ];
+    ]);
     if answer == "less" {
         let remove = saved.is_none();
         let label = tr!(if remove {

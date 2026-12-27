@@ -1,7 +1,9 @@
 #Requires -Version 7.4
 # Private test profile, temporary Git repository, no model or user project.
-param([Parameter(Mandatory)][string]$Desktop, [switch]$Probe, [switch]$Trace, [switch]$Boundary, [switch]$Native, [string]$IioSource)
+param([Parameter(Mandatory)][string]$Desktop, [switch]$Probe, [switch]$Trace, [switch]$Boundary, [switch]$Native, [string]$IioSource,
+      [ValidateRange(1, 12)][int]$TimeoutScale = 1)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/verify-preview.ps1"
 if ($IioSource) { $Native = $true }
 if ($Native) { $Boundary = $true }
 $exe = (Resolve-Path -LiteralPath $Desktop).Path
@@ -123,8 +125,10 @@ if ($Probe) {
         if ((git -C $repo status --porcelain) -or @(git -C $repo worktree list).Count -ne 1) { throw 'Probe did not clean up' }
     }
 }
+. "$PSScriptRoot/fixture-window.ps1"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $seconds = if ($Native) { 35 } elseif ($Boundary) { 24 } elseif ($Probe) { 23 } else { 12 }
+$seconds *= $TimeoutScale
 $settings = @{
     ARCHMAP_LANGUAGE='zh-CN'; ARCHMAP_SHOT_DELAY=($seconds * 1000).ToString()
     ARCHMAP_DESKTOP_STATE="$work\state\workspace.json"; ARCHMAP_DATA_DIR="$work\data"
@@ -136,14 +140,9 @@ if ($Native) { $argsList += @('--select','A1,A2,A3') }
 elseif ($Boundary) { $argsList += @('--select','A3,A4') }
 $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -Environment $settings -ArgumentList $argsList
 $until = [DateTime]::UtcNow.AddSeconds($seconds)
-do {
-    $app.Refresh()
-    if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
-    Start-Sleep -Milliseconds 100
-} while (!$app.HasExited -and [DateTime]::UtcNow -lt $until)
-if ($app.HasExited -or $app.MainWindowHandle -eq [IntPtr]::Zero -or $app.Path -ne $exe) { throw "Missing window for $work" }
 $ae = [System.Windows.Automation.AutomationElement]
-$window = $ae::FromHandle($app.MainWindowHandle)
+$handle = Wait-CoevonWindow $app $exe $until
+$window = $ae::FromHandle($handle)
 if ($window.Current.ProcessId -ne $app.Id) { throw 'Unexpected window owner' }
 function Wait-SignalControl([string]$Id, [switch]$AllowDisabled) {
     $condition = [System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty, $Id)
@@ -208,12 +207,6 @@ if ($Boundary) {
     }
     $pin.GetCurrentPattern($invoke).Invoke()
 }
-# The desktop may minimize the test window while running a sandboxed child.
-# A minimized WinUI window produces a tiny blank PNG with a successful exit.
-$pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
-if ($pattern.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
-    $pattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
-}
-if (!$app.WaitForExit(43000) -or $app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $shot)) { throw "Missing screenshot in $work" }
-if ((Get-Item -LiteralPath $shot).Length -lt 4096) { throw "Blank or minimized screenshot in $work" }
+if (!$app.WaitForExit(($seconds + 8) * 1000) -or $app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $shot)) { throw "Missing screenshot in $work" }
+Assert-CoevonPreview $shot
 Write-Output $shot

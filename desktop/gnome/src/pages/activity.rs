@@ -14,7 +14,6 @@ use adw::prelude::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::Future;
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -67,12 +66,10 @@ async fn open(task: bool) {
     });
     a.present(&p.dialog);
 }
-fn act(action: Value) -> impl Future<Output = bool> + 'static {
-    async move {
-        app()
-            .ask("actOnActivity", json!({ "action": action }))
-            .await
-    }
+async fn act(action: Value) -> bool {
+    app()
+        .ask("actOnActivity", json!({ "action": action }))
+        .await
 }
 fn list(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()

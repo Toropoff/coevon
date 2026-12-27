@@ -316,6 +316,7 @@ changes-title = التغييرات
 changes-reading = قراءة الكود
 changes-reading-said = بعد القراءة تظهر هنا تغييرات هذا المستودع غير المودَعة مرتبةً حسب الخطوات. المستودع الكبير يستغرق بضع عشرات من الثواني.
 changes-unseen = لا يمكن عرض التغييرات الآن
+drill-changes-incomplete = قد لا تظهر بعض التغييرات. سيعيد Coevon المحاولة تلقائيًا.
 changes-none = لا تغييرات بعد
 changes-none-said = عندما تغيّر أنت أو أي وكيل (Claude Code أو Codex أو Cursor…) الكود في هذا المستودع دون إيداعه، يظهر ذلك هنا خلال ثوانٍ وتُعلَّم الخطوة على الخريطة بأنها تغيّرت.
 changes-sub = { $files ->
@@ -3304,6 +3305,10 @@ pmaps-can-t-save-map = تعذّر حفظ مسودة الخريطة
 
 ## Repo group (service)
 rgroup-repository-set-map-only = هذا المستودع مضبوط على «الخريطة فقط»: لا يُقرأ كوده، لذا لا يمكن رؤيته هنا. ألغِ تحديد «الخريطة فقط» في مجموعة المستودعات.
+rgroup-system-stale = تغيّرت المجموعة أو إحدى الخرائط أثناء إنشاء خريطة النظام. أعد إنشاءها.
+rgroup-empty-member = يجب أن يكون لكل مستودع في المجموعة اسم.
+rgroup-changed = تغيّرت مجموعة المستودعات في مكان آخر. أعِد فتح النافذة وحاول مجددًا.
+rgroup-already-here = هذا المستودع موجود هنا بالفعل أو مشغول.
 rgroup-repo-group-couldn-t = تعذّر حفظ مجموعة المستودعات: { $e }
 rgroup-repo-group-file-couldn = تعذّر حفظ ملف مجموعة المستودعات: { $e }
 rgroup-repo-group-file-can = تعذّرت قراءة ملف مجموعة المستودعات هذا: { $e }
@@ -3398,6 +3403,13 @@ hsession-older-project-preferences-couldn = تعذّرت قراءة تفضيلا
 hsession-project-preferences-couldn-t = تعذّرت قراءة تفضيلات المشروع: { $e }
 hsession-map-activity-waiting-for = تعذّرت قراءة نشاط الخريطة الذي ينتظر المراجعة: { $e }
 hsession-recent-projects-couldn-t = تعذّر حفظ المشاريع الأخيرة: { $e }
+window-state-unsaved = توجد تغييرات غير محفوظة على هذه الخريطة
+window-state-conflict = عدّلت نافذة أخرى الطلب نفسه أو أمر الاختبار نفسه. بقيت النسخة المحفوظة سليمة. اختر الإلغاء لنسخ تعديلاتك أولًا.
+window-state-unavailable = تعذّر حفظ إعدادات النافذة لهذه الخريطة. تحقّق من صلاحيات الوصول إلى الملف أو اختر الإلغاء لنسخ تعديلاتك أولًا.
+window-state-discard = تجاهل التغييرات غير المحفوظة
+hsession-orders-changed = تغيّرت المهام المحددة. راجع القائمة المحدّثة قبل المتابعة.
+hsession-uncertain-target = تغيّر موضع الشيفرة الأصلي لـ { $id }. احتفظ بملاحظاتك، ثم أزل المرجع القديم وأعد اختيار الهدف.
+hsession-preferences-conflict = غيّرت نافذة أخرى البيانات نفسها. انسخ التعديلات التي تريد الاحتفاظ بها. للتخلي عن التعديلات غير المحفوظة، أعد فتح الخريطة الحالية.
 hsession-project-preferences-couldn-t-2 = تعذّر حفظ تفضيلات المشروع: { $e }
 hsession-task-can-t-be = تعذّر العثور على هذه المهمة؛ حدّث قائمة المهام.
 hsession-project-s-tasks-couldn = تعذّرت قراءة مهام المشروع؛ حدّث وحاول مرة أخرى
@@ -3443,6 +3455,7 @@ next-can-be-reviewed-once = يمكن مراجعتها بعد أن تسلّم ك�
 
 ## Service: map_updates
 map-updates-map-update-agent-handed = تحديث الخريطة الذي سلّمه الوكيل فيه ما لا يستطيع التطبيق قراءته. اطلب من الوكيل تشغيل الفحص والإصلاح حتى ينجح، ثم تسليمه.
+map-updates-changed = تغيّرت الخريطة أو التحديث المقترح. راجع المحتوى مرة أخرى.
 map-updates-no-map-update-waiting = لا يوجد تحديث للخريطة بانتظار المراجعة
 map-updates-after-accepting-map-check = بعد القبول يفشل فحص الخريطة: { $first }
 map-updates-map-update-agent-handed-2 = تحديث الخريطة الذي سلّمه الوكيل ليس JSON كاملًا؛ يوجد خطأ قرب السطر { $line }. اطلب من الوكيل إصلاحه ثم تسليمه.
@@ -3830,7 +3843,7 @@ integration-external-map-s-review = انتهت صلاحية مراجعة الخ�
 integration-task-branch-has-moved = ابتعد فرع المهمة عن خط الأساس المجمّد
 integration-worktree-changed-before-committing = تغيّر الـ worktree قبل الإيداع
 integration-files-changed-after-staging = تغيّرت ملفات بعد التجهيز؛ راجع مرة أخرى
-integration-commit-hook-changed-content = غيّر خطاف إيداع المحتوى؛ يحتاج إلى مراجعة جديدة
+integration-commit-hook-changed-content = يختلف محتوى الإيداع أو سجله عمّا تمت مراجعته. راجعه مجددًا قبل الدمج.
 integration-committed-but-task-worktree = أُودع، لكن worktree المهمة لا يزال فيه تغييرات
 integration-git-checkout-filter-would = سيغيّر مرشّح سحب في Git المحتوى الذي رُوجع لـ { $file }؛ راجعه مرة أخرى بصيغة نسخة العمل الهدف
 integration-target-workspace-s-file = يحتاج محتوى ملفات مساحة العمل الهدف إلى فحص جديد. { $path }
@@ -4302,8 +4315,9 @@ evidence-decision-record-can-t = تعذّر العثور على سجل القر�
 
 ## Library: worktree
 worktree-dispatch-needs-clean-git = يحتاج الإسناد إلى مساحة عمل Git نظيفة؛ أودِع التغييرات أو ضعها في stash أولًا.
-worktree-git-merge-or-rebase = لا يزال دمج أو rebase في Git جاريًا
+worktree-git-operation-in-progress = لا تزال عملية Git جارية ({ $state }). تحقّق من git status قبل المتابعة.
 worktree-needs-root-folder-git = يحتاج إلى المجلد الجذر لمساحة عمل Git
+worktree-external-name-collision = يتطابق اسم الملف المعدّل @external-map في المستودع مع علامة الخريطة الخارجية. اترك هذا الملف دون تغيير في هذه المهمة.
 worktree-map-isn-t-committed = الخريطة غير مودَعة
 worktree-task-folder-must-be = يجب أن يكون مجلد المهمة خارج مساحة العمل
 worktree-map-path-has-no = ليس لمسار الخريطة اسم ملف
@@ -5494,6 +5508,7 @@ viewer-report-scope-out = { $count ->
 }
 viewer-report-scope-none = لم يُحدَّد أي حد، فلا يمكن الحكم. أضف --allow مع ملف أو مجلد.
 viewer-report-scope-stale = لم يعد الحد المحفوظ يطابق الخريطة، فلا يمكن الحكم. اختر الميزات المسموح بها من جديد.
+viewer-report-split-index = تختلف النسخ المُعدّة للإيداع من هذه الملفات عن نسخ العمل. تُجرى الاختبارات على نسخ العمل. راجع التغييرات المُعدّة قبل الإيداع.
 viewer-report-test = هل نجح الاختبار؟
 viewer-report-test-none = لم يُشغَّل أي اختبار، فلا دليل هنا على أنه يعمل. أضف --test "أمر الاختبار".
 viewer-report-test-ok = نجح: { $command } ({ $seconds } ث)
@@ -5533,6 +5548,7 @@ finish-files = { $count ->
 }
 finish-test = اختبارك: { $result }
 finish-no-test = لم يُشغَّل أي اختبار.
+finish-during-test = تغيّرت هذه الملفات أثناء الاختبار. ستُراجَع التغييرات المتبقية عند التوقف التالي.
 finish-page = التقرير الكامل: { $path }
 finish-failed = تعذر على Coevon كتابة التقرير: { $problem }
 finish-too-long = استغرق وقتًا طويلًا في هذا المشروع. شغّل coevon report بنفسك.

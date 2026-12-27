@@ -215,6 +215,8 @@ fn business_work_without_targets_keeps_its_role_explicit_files_and_version() {
     let mut prefs = Prefs::default();
     prefs.chat.turns.push(turn.clone());
     prefs.todos.push(Todo {
+        order_id: None,
+        extra: Default::default(),
         map: None,
         legacy_item: None,
         step: plan.work[0].title.clone(),
@@ -370,6 +372,8 @@ fn reviewed_subset_freezes_to_real_journal_and_diff_while_drafts_survive() {
     let mut prefs = Prefs {
         todos: vec![
             Todo {
+                order_id: None,
+                extra: Default::default(),
                 map: None,
                 legacy_item: None,
                 step: "A1".into(),
@@ -380,6 +384,8 @@ fn reviewed_subset_freezes_to_real_journal_and_diff_while_drafts_survive() {
                 work: None,
             },
             Todo {
+                order_id: None,
+                extra: Default::default(),
                 map: None,
                 legacy_item: None,
                 step: "A2".into(),

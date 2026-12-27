@@ -36,6 +36,9 @@ pub fn plain_relative(name: &str) -> bool {
                         | "COM7"
                         | "COM8"
                         | "COM9"
+                        | "COM¹"
+                        | "COM²"
+                        | "COM³"
                         | "LPT1"
                         | "LPT2"
                         | "LPT3"
@@ -45,8 +48,27 @@ pub fn plain_relative(name: &str) -> bool {
                         | "LPT7"
                         | "LPT8"
                         | "LPT9"
+                        | "LPT¹"
+                        | "LPT²"
+                        | "LPT³"
                 )
         })
+}
+
+#[test]
+fn scope_paths_exclude_device_aliases_in_every_component() {
+    for name in [
+        "bin/NUL .txt",
+        "com¹.exe",
+        "x/LPT²/file",
+        "cOm³.cfg",
+        "aux .a.b",
+    ] {
+        assert!(!plain_relative(name), "{name}");
+    }
+    for name in ["bin/COM10.txt", "com¹-extra.exe", "x/my lpt².doc"] {
+        assert!(plain_relative(name), "{name}");
+    }
 }
 
 pub fn is_link(metadata: &fs::Metadata) -> bool {

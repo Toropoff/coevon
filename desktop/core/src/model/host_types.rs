@@ -21,7 +21,7 @@ records! {
     }
     RepoPulled { from: String, to: String }
     AssemblyState {
-        state: String, text: Option<String>, problem: Option<String>, files: Vec<String>, sources_changed: Vec<SourceChanged>,
+        state: String, revision: Option<String>, text: Option<String>, problem: Option<String>, files: Vec<String>, sources_changed: Vec<SourceChanged>,
     }
     TakePreviewState {
         key: String, state: String, files: i32, lines: i64, functions: Vec<TakeFunction>, needs: Vec<String>, outside: i32,
@@ -59,7 +59,7 @@ records! {
         repo: Option<String>, source: Option<String>,
     }
     CreatingSummary { stages: i32, steps: i32, files: i32, covered: i32, overview: bool }
-    MapUpdateState { items: Vec<MapUpdateItem>, problem: Option<String> }
+    MapUpdateState { items: Vec<MapUpdateItem>, problem: Option<String>, revision: Option<String> }
     MapUpdateItem { key: String, kind: String, title: String, before: Vec<String>, after: Vec<String>, refused: Option<String> }
     RepoState { tone: String, text: String, hint: String, checked_at: Option<i64>, checking: bool }
     TodoWork { writes_map: bool, files: String }
@@ -67,9 +67,10 @@ records! {
     TodoItem {
         key: String, step: String, title: Option<String>, checked: bool, note: String, roles: Vec<String>, targets: Vec<String>,
         work: Option<TodoWork>, basket: Option<super::map::Basket>, editable: bool, map: Option<MapTodo>,
+        target_problem: Option<String>, note_key: Option<String>,
     }
     RoleSplit { role: String, steps: Vec<String> }
-    TodoState { items: Vec<TodoItem>, selected: i32, split: Vec<RoleSplit>, unowned: Vec<String>, preparing: bool }
+    TodoState { revision: Option<String>, items: Vec<TodoItem>, selected: i32, split: Vec<RoleSplit>, unowned: Vec<String>, preparing: bool }
     RoleSetting {
         provider: String, model: String, effort: String, reviewer: String, review_agent: String, review_model: String,
         review_effort: String,
@@ -188,7 +189,7 @@ records! {
     ContextItem { kind: String, label: String, bytes: i64, secret: bool }
     ContextPreview { items: Vec<ContextItem>, total: i64, limit: i64, access: String, problem: Option<String> }
     ChatState {
-        mode: String, history: bool, provider: String, provider_name: String, model: String, effort: String,
+        project_key: Option<String>, busy: bool, mode: String, history: bool, provider: String, provider_name: String, model: String, effort: String,
         models: Vec<String>, efforts: Vec<String>, catalog: String, catalog_busy: bool, draft: String, steps: Vec<String>,
         files: Vec<String>, feedback_to: Option<i32>, page: i32, pages: i32, turns: Vec<ChatTurn>, live: Option<LiveTurn>,
         context: Option<ContextPreview>,
@@ -216,6 +217,9 @@ impl UsageView {
     }
 }
 impl ProjectState {
+    pub fn identity(&self) -> String {
+        format!("{}\0{}", self.map, self.repo)
+    }
     pub fn role_name(&self, id: &str) -> String {
         self.roles.get(id).cloned().unwrap_or_else(|| id.into())
     }

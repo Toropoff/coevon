@@ -109,7 +109,7 @@ fn batched_diff_keeps_path_scoped_hunks_and_the_rename_source() {
     fs::write(repo.join("src/gone.py"), "# removed\n").unwrap();
     fs::write(
         repo.join("src/edit.py"),
-        "def first():\n    return 1\n\ndef last():\n    return 1\n",
+        "# before\n\ndef first():\n    return 1\n\ndef last():\n    return 1\n",
     )
     .unwrap();
     fs::write(repo.join(".gitattributes"), "src/binary.py -diff\n").unwrap();
@@ -120,6 +120,7 @@ fn batched_diff_keeps_path_scoped_hunks_and_the_rename_source() {
     git(&repo, &["config", "diff.mnemonicPrefix", "true"]);
     git(&repo, &["config", "color.ui", "always"]);
     git(&repo, &["config", "diff.suppressBlankEmpty", "true"]);
+    git(&repo, &["config", "diff.interHunkContext", "20"]);
     let dest = format!("src/{renamed}");
     git(&repo, &["mv", "src/old.py", &dest]);
     fs::write(
@@ -134,7 +135,7 @@ fn batched_diff_keeps_path_scoped_hunks_and_the_rename_source() {
     .unwrap();
     fs::write(
         repo.join("src/edit.py"),
-        "def first():\n    return 1\n\ndef last():\n    return 2\n",
+        "# after\n\ndef first():\n    return 1\n\ndef last():\n    return 2\n",
     )
     .unwrap();
     fs::remove_file(repo.join("src/gone.py")).unwrap();

@@ -467,7 +467,12 @@ fn neighbours(d: &MapData, id: &str) -> gtk::Widget {
     let (before, after) = d.around(&[id.to_owned()]);
     let side = |s: Option<&crate::model::map::Step>, label: &str, none: &str| {
         let name = s.map_or(tr!("neighbour-none"), |s| {
-            format!("{} {}", data(&s.id), data(&s.title))
+            let title = s.title.trim();
+            if title.is_empty() || title == s.id {
+                data(&s.id)
+            } else {
+                format!("{} {}", data(&s.id), data(title))
+            }
         });
         let label = tr!(label);
         let b = gtk::Button::new();
@@ -479,7 +484,7 @@ fn neighbours(d: &MapData, id: &str) -> gtk::Widget {
         b.set_sensitive(s.is_some());
         kit::name(
             &b,
-            &s.map_or_else(|| tr!(none), |s| format!("{label} {} {}", s.id, s.title)),
+            &s.map_or_else(|| tr!(none), |_| format!("{label} {name}")),
         );
         if let Some(id) = s.map(|s| s.id.clone()) {
             b.connect_clicked(move |_| show(&id));

@@ -9,78 +9,75 @@ use crate::{col, tr};
 use adw::prelude::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::future::Future;
 use std::rc::Rc;
 
 /// Signs off. An item every phase called not relevant needs the person's own reason first.
-pub fn accept(shown: TaskState) -> impl Future<Output = bool> + 'static {
-    async move {
-        // The button may have been drawn before the latest verdicts arrived.
-        let mut t = now().filter(|n| n.id == shown.id).unwrap_or(shown);
-        // The engine signs off exactly the content that was read here, so it is read first when only one phase's changes are.
-        if proof(&t).is_none() {
-            if !app().ask("taskDiff", Value::Null).await {
-                return false;
-            }
-            t = now().filter(|n| n.id == t.id).unwrap_or(t);
-        }
-        let proof = proof(&t);
-        let open: Vec<AcceptanceRow> = t
-            .acceptance
-            .iter()
-            .flat_map(|a| &a.rows)
-            .filter(|r| r.status == "needs_reason")
-            .cloned()
-            .collect();
-        if open.is_empty() {
-            return run(
-                &t,
-                json!({ "action": "accept", "prepare": true, "proof": proof }),
-            )
-            .await;
-        }
-        let fields = col![12; kit::hint(&tr!("tasks-every-phase-judged-not"))];
-        let boxes: Rc<Vec<(String, Area)>> = Rc::new(
-            open.iter()
-                .map(|r| {
-                    let a = Area::new("", &tr!("tasks-why-item-can-be"), 56, 160);
-                    fields.append(&kit::area_field(
-                        &tr!("tasks-item-2", key = r.key.as_str(), text = r.text.as_str()),
-                        &a,
-                    ));
-                    (r.key.clone(), a)
-                })
-                .collect(),
-        );
-        let q = Question::new(&tr!("tasks-these-items-weren-t"), "", &fields).answer(
-            "yes",
-            &tr!("tasks-write-reason-sign-off"),
-            true,
-        );
-        q.enable("yes", false);
-        for (_, a) in boxes.iter() {
-            let (own, q) = (Rc::downgrade(&boxes), q.clone());
-            a.on_change(move |_| {
-                q.enable(
-                    "yes",
-                    own.upgrade()
-                        .is_some_and(|b| b.iter().all(|b| !b.1.text().trim().is_empty())),
-                )
-            });
-        }
-        if q.ask().await != "yes" {
+pub async fn accept(shown: TaskState) -> bool {
+    // The button may have been drawn before the latest verdicts arrived.
+    let mut t = now().filter(|n| n.id == shown.id).unwrap_or(shown);
+    // The engine signs off exactly the content that was read here, so it is read first when only one phase's changes are.
+    if proof(&t).is_none() {
+        if !app().ask("taskDiff", Value::Null).await {
             return false;
         }
-        let waivers: Vec<_> = boxes
-            .iter()
-            .map(|(key, a)| json!({ "key": key, "reason": a.text().trim() }))
-            .collect();
-        run(
-            &t,
-            json!({ "action": "accept", "prepare": true, "waivers": waivers, "proof": proof }),
-        )
-        .await
+        t = now().filter(|n| n.id == t.id).unwrap_or(t);
     }
+    let proof = proof(&t);
+    let open: Vec<AcceptanceRow> = t
+        .acceptance
+        .iter()
+        .flat_map(|a| &a.rows)
+        .filter(|r| r.status == "needs_reason")
+        .cloned()
+        .collect();
+    if open.is_empty() {
+        return run(
+            &t,
+            json!({ "action": "accept", "prepare": true, "proof": proof }),
+        )
+        .await;
+    }
+    let fields = col![12; kit::hint(&tr!("tasks-every-phase-judged-not"))];
+    let boxes: Rc<Vec<(String, Area)>> = Rc::new(
+        open.iter()
+            .map(|r| {
+                let a = Area::new("", &tr!("tasks-why-item-can-be"), 56, 160);
+                fields.append(&kit::area_field(
+                    &tr!("tasks-item-2", key = r.key.as_str(), text = r.text.as_str()),
+                    &a,
+                ));
+                (r.key.clone(), a)
+            })
+            .collect(),
+    );
+    let q = Question::new(&tr!("tasks-these-items-weren-t"), "", &fields).answer(
+        "yes",
+        &tr!("tasks-write-reason-sign-off"),
+        true,
+    );
+    q.enable("yes", false);
+    for (_, a) in boxes.iter() {
+        let (own, q) = (Rc::downgrade(&boxes), q.clone());
+        a.on_change(move |_| {
+            q.enable(
+                "yes",
+                own.upgrade()
+                    .is_some_and(|b| b.iter().all(|b| !b.1.text().trim().is_empty())),
+            )
+        });
+    }
+    if q.ask().await != "yes" {
+        return false;
+    }
+    let waivers: Vec<_> = boxes
+        .iter()
+        .map(|(key, a)| json!({ "key": key, "reason": a.text().trim() }))
+        .collect();
+    run(
+        &t,
+        json!({ "action": "accept", "prepare": true, "waivers": waivers, "proof": proof }),
+    )
+    .await
 }
 /// Which content the changes and checks on show were read from.
 fn proof(t: &TaskState) -> Option<Value> {
