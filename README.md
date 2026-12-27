@@ -6,7 +6,7 @@
 
 ### The open-source Shared Model Interaction (SMI) harness that lets anyone run a large software project.
 
-**You stay in control, engineers see everything, and AI works within limits.** Coevon turns any codebase into a shared map you can read and click through, helps you say what may change, and reports in plain words what an AI tool did. The facts come from static analysis on your own computer, not from a model's guess. Works with **Claude Code, Codex, Cursor** and other tools on **Windows, macOS and Linux**.
+**You stay in control, engineers see everything, and AI works within limits.** Models stay swappable — Coevon is the shared map, scope guard, and evidence layer around them. It turns any codebase into a map you can read and click through, helps you say what may change, and reports in plain words what an AI tool did. The facts come from static analysis on your own computer, not from a model's guess. Works with **Claude Code, Codex, Cursor** and other tools on **Windows, macOS and Linux**.
 
 [![CI](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml/badge.svg)](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/Release-v1.3.2-2EA44F?style=flat-square)](https://github.com/rockpunkgod/coevon/releases/tag/v1.3.2)
@@ -94,7 +94,7 @@ How the three windows are held to the same features, and what differs by system:
 
 ## 🐧 Real-World Proof: Linux Kernel Maps & Upstream Patch
 
-To prove **Coevon v1.1** on real systems C instead of toy repos, we ran v1.1's zero-LLM C mapper (with `#ifdef` conditional body recovery and C callback/route dispatch tracing) directly against the **Linux kernel**:
+Rather than replacing kernel fuzzers (Syzkaller) or rule-based scanners (Smatch, Coccinelle), we stress-tested Coevon's zero-LLM C mapper (with `#ifdef` conditional body recovery and C callback/route dispatch tracing), boundary tests, and scoped fix loop directly on the **Linux kernel**:
 
 | Interactive Offline Map (Zero Install) | Scope & Structure | Preview |
 | --- | --- | --- |
@@ -126,7 +126,7 @@ Whether you're **transitioning from Vibe Coding toy repos to a real project** or
 
 The breakthrough of the GUI was letting you **point at a file** instead of describing it. AI Chat dragged us back into describing everything in prose — which repo, what architecture, what to change, what not to touch, and what "done" means.
 
-**Coevon** (*Co-evolution*) explores **Shared Model Interaction (SMI)**: `CLI (Command) → GUI (Object) → Chat (Prompt) → Agent (Goal) → SMI (Intent + Shared Model)`. Guided by seven principles — *Point not describe · Intent not instruction · State not transcripts · Preview not speculate · Decide not micromanage · Evidence not claims · Evolve not reset* — Coevon v1.3 proves SMI in software engineering first (*Phase 1: Coevon for Engineering*).
+**Coevon** (*Co-evolution*) is the **harness for Shared Model Interaction (SMI)** — everything *around* the model: `CLI (Command) → GUI (Object) → Chat (Prompt) → Agent (Goal) → SMI (Intent + Shared Model)`. Other tools help AI write faster (worktree orchestrators) or read cheaper (code-graph MCPs); Coevon joins the shared map, enforceable file boundary, and real diff/test evidence into one human-in-control loop. Guided by seven principles — *Point not describe · Intent not instruction · State not transcripts · Preview not speculate · Decide not micromanage · Evidence not claims · Evolve not reset* — Coevon v1.3 proves SMI in software engineering first (*Phase 1: Coevon for Engineering*).
 Read the full vision, 8-step loop, and 3-space UI north star (*World · Decisions · Evolution*) in **[The Coevon Manifesto](MANIFESTO.md)**.
 
 ---

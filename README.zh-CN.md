@@ -6,7 +6,7 @@
 
 ### 让普通人也能驾驭大型软件项目的开源共享模型交互（SMI）Harness
 
-**让小白有掌控感，让工程师有透明度，让 AI 有边界。** Coevon 把任意代码库变成人和 AI 共用的、看得懂且点得开的地图，帮你划定哪里能改，再用白话告诉你 AI 做了什么。事实来自本机的静态分析，不靠模型猜。可以配合 **Claude Code、Codex、Cursor** 等工具，在 **Windows、macOS、Linux** 上使用。
+**让小白有掌控感，让工程师有透明度，让 AI 有边界。** 模型随时可换——Coevon 是模型之外的共享地图、边界护栏与证据验收层。它把任意代码库变成看得懂且点得开的地图，帮你划定哪里能改，再用白话告诉你 AI 做了什么。事实来自本机的静态分析，不靠模型猜。可以配合 **Claude Code、Codex、Cursor** 等工具，在 **Windows、macOS、Linux** 上使用。
 
 [![CI](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml/badge.svg)](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/Release-v1.3.2-2EA44F?style=flat-square)](https://github.com/rockpunkgod/coevon/releases/tag/v1.3.2)
@@ -94,7 +94,7 @@ coevon init --agents --allow file:src/orders.py --commits
 
 ## 🐧 真实实践证明：Linux 内核全量地图与上游补丁
 
-为了在真实大型 C 代码库（而非玩具仓库）中验证 **Coevon v1.1** 的零模型 C 语言成图能力（含 `#ifdef` 条件编译体还原与 C 回调/路由分发追踪），我们直接用 Coevon v1.1 映射了 **Linux 内核**（全部离线单文件 HTML，免安装直接打开下钻）：
+Coevon 的目标不是替代内核 fuzzer（Syzkaller）或规则扫描器（Smatch、Coccinelle），而是验证零模型 C 语言成图（含 `#ifdef` 条件编译体还原与 C 回调/路由分发追踪）、边界实跑与划范围修复闭环能否扛住真实超大型系统——我们直接拿 **Linux 内核** 做实测（全部离线单文件 HTML，免安装直接打开下钻）：
 
 | 在线交互地图（免安装直开） | 覆盖范围与结构 | 预览 |
 | --- | --- | --- |
@@ -126,7 +126,7 @@ coevon init --agents --allow file:src/orders.py --commits
 
 传统 GUI 的伟大之处在于让你**直接点选文件，而不是描述它**；而 AI Chat 把我们重新拉回了用大段自然语言反复描述项目、架构、范围与验收标准的时代。
 
-**Coevon（科沃恩，源自 *Co-evolution*）** 正在验证下一代人机交互范式：`CLI (Command) → GUI (Object) → Chat (Prompt) → Agent (Goal) → SMI (Intent + Shared Model)`。围绕七条核心原则——**指向而非描述 · 意图而非指令 · 状态而非聊天记录 · 预览而非想象 · 决策而非微操 · 证据而非承诺 · 演进而非重置**——Coevon v1.3 先在软件工程场景中严格证明范式（第一阶段：*Coevon for Engineering*），再向更多复杂系统演进。
+**Coevon（科沃恩，源自 *Co-evolution*）** 是**共享模型交互（SMI）除了模型之外的整套 Harness**：`CLI (Command) → GUI (Object) → Chat (Prompt) → Agent (Goal) → SMI (Intent + Shared Model)`。编排器帮 AI 写得更快，代码图工具帮 AI 读得更省，Coevon 则把共享地图、可执行的文件边界和真实 diff/测试证据焊成一条由人掌控的闭环。围绕七条核心原则——**指向而非描述 · 意图而非指令 · 状态而非聊天记录 · 预览而非想象 · 决策而非微操 · 证据而非承诺 · 演进而非重置**——Coevon v1.3 先在软件工程场景中严格证明范式（第一阶段：*Coevon for Engineering*），再向更多复杂系统演进。
 完整阅读八步协作闭环、七大引擎与三空间界面北极星（*World · Decisions · Evolution*）：**[Coevon 宣言与 SMI 范式](docs/MANIFESTO.zh-CN.md)**。
 
 ---
