@@ -69,17 +69,23 @@ pub fn location(view: &View) -> Result<PathBuf, String> {
 pub fn lock(view: &View) -> Result<std::fs::File, String> {
     let path = guide::index::local_file(view.ws, view.path, view.activity_root, "selection.lock")?;
     let lock = crate::setup::open_append(&path)?;
-    for delay in [5, 10, 20, 40, 80, 160, 320] {
+    // A rotation can queue several hooks at once. Exponential sleeps leave
+    // too few opportunities for each waiter to acquire the lock in turn.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let interval = std::time::Duration::from_millis(5 + u64::from(std::process::id() % 7));
+    loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
+            Err(e @ std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(e.to_string());
+                }
+                std::thread::sleep(interval.min(remaining));
             }
             Err(e) => return Err(e.to_string()),
         }
     }
-    lock.try_lock().map_err(|e| e.to_string())?;
-    Ok(lock)
 }
 
 /// The rules and the map itself are never opened to a tool, nor is anything outside the mapped code.

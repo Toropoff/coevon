@@ -1274,3 +1274,35 @@ fn blocked_rotation_keeps_concurrent_refusals_and_legacy_rows() {
     assert_eq!(found["count"], 7, "{found}");
     assert_eq!(found["other"][6]["file"], "old.py");
 }
+
+#[test]
+fn refused_edits_survive_a_busy_selection_writer() {
+    let shop = Shop::new();
+    shop.done(LIMIT);
+    let log = shop.blocked_log();
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(log.with_file_name("selection.lock"))
+        .unwrap();
+    writer.lock().unwrap();
+    let ready = std::sync::Barrier::new(7);
+    std::thread::scope(|scope| {
+        let ready = &ready;
+        for i in 0..6 {
+            let shop = &shop;
+            scope.spawn(move || {
+                ready.wait();
+                assert!(!shop.edits(&format!("queued{i}.py")));
+            });
+        }
+        ready.wait();
+        std::thread::sleep(std::time::Duration::from_millis(850));
+        writer.unlock().unwrap();
+    });
+    let text = fs::read_to_string(log).unwrap();
+    assert_eq!(text.lines().count(), 6);
+    for i in 0..6 {
+        assert!(text.contains(&format!("queued{i}.py")), "{text}");
+    }
+}

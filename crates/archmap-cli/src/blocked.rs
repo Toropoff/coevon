@@ -111,7 +111,9 @@ fn wanted(event: &Value) -> Vec<(&Path, Op)> {
 
 /// Records what a refused event asked for. The refusal stands whether or not this can be written.
 pub fn record(view: &View, selection: &Selection, event: &Value) {
-    let _ = try_record(view, selection, event);
+    if let Err(problem) = try_record(view, selection, event) {
+        eprintln!("blocked.jsonl: {problem}");
+    }
 }
 
 fn try_record(view: &View, selection: &Selection, event: &Value) -> Result<(), String> {
