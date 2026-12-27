@@ -80,6 +80,7 @@ jobs:
       - name: Run Python contracts and check both offline viewers
         run: |
           node --version
+          python -m pip install --requirement scripts/facts/requirements.txt
           python -m unittest tests/test_native_queries.py tests.test_contracts.HashTests -v
 
   unix:

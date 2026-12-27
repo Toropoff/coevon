@@ -148,12 +148,21 @@ try
             a.Note = "version " + round;
             b.Tests["run"] = new("check", ["--round", round.ToString()], 30);
             using var ready = new Barrier(2);
-            void Write(AppState s)
+            StateSave Write(AppState s)
             {
                 Expect(ready.SignalAndWait(TimeSpan.FromSeconds(10)), "timeout");
-                Expect(s.Save(map) == StateSave.Saved, "parallel write failed");
+                return s.Save(map);
             }
-            Task.WaitAll(Task.Run(() => Write(a)), Task.Run(() => Write(b)));
+            var states = new[] { a, b };
+            var results = Task.WhenAll(states.Select(s => Task.Run(() => Write(s)))).GetAwaiter().GetResult();
+            // A slow flush may exceed the other window's bounded mutex wait.
+            // Require progress, then retry only an unavailable writer with its original baseline.
+            Expect(results.Contains(StateSave.Saved), $"neither writer saved: {string.Join(", ", results)}");
+            for (var i = 0; i < results.Length; i++)
+            {
+                if (results[i] == StateSave.Unavailable) results[i] = states[i].Save(map);
+                Expect(results[i] == StateSave.Saved, $"writer {i} returned {results[i]}");
+            }
             var disk = AppState.Load(map);
             Expect(disk.Note == a.Note && disk.Tests["run"].Args.SequenceEqual(b.Tests["run"].Args),
                 "parallel edits overwritten");
