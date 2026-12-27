@@ -4,9 +4,9 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Français](README.fr.md) · [Русский](README.ru.md) · [العربية](README.ar.md)
 
-### The AI visual management platform that lets anyone run a large software project.
+### The open-source Shared Model Interaction (SMI) harness that lets anyone run a large software project.
 
-**You stay in control, engineers see everything, and AI works within limits.** Coevon turns any codebase into a map you can read and click through, helps you say what may change, and reports in plain words what an AI tool did. The facts come from static analysis on your own computer, not from a model's guess. Works with **Claude Code, Codex, Cursor** and other tools on **Windows, macOS and Linux**.
+**You stay in control, engineers see everything, and AI works within limits.** Coevon turns any codebase into a shared map you can read and click through, helps you say what may change, and reports in plain words what an AI tool did. The facts come from static analysis on your own computer, not from a model's guess. Works with **Claude Code, Codex, Cursor** and other tools on **Windows, macOS and Linux**.
 
 [![CI](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml/badge.svg)](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/Release-v1.3.2-2EA44F?style=flat-square)](https://github.com/rockpunkgod/coevon/releases/tag/v1.3.2)
@@ -31,18 +31,26 @@
 
 ## See it, limit it, check it
 
-Four commands cover the loop. They work on every platform and don't need an AI model.
+Install once (CLI, native desktop app, and code reader; checks SHA-256) and try it in any Git repo — no config file and no AI sign-in needed for your first run:
 
 ```sh
-# draw the project and open the map
-coevon map .
-# find the code behind an error, a URL or a stack
-coevon trace "Order 42 was not found"
-# list only what an AI tool needs to read next
-coevon entry
-# say what was changed, what it may affect, and if it kept to the limit
-coevon report --allow src/orders --test "npm test"
+# macOS / Linux (no sudo, installs into ~/.local)
+curl -fsSL https://rockpunkgod.github.io/coevon/install.sh | sh
 ```
+
+```powershell
+# Windows (PowerShell)
+irm https://rockpunkgod.github.io/coevon/install.ps1 | iex
+```
+
+Start with one command — draw the map, or check what an AI tool just changed:
+
+```sh
+coevon map .                                       # draw the project and open the map
+coevon report --allow src/orders --test "npm test" # what changed, what it affects, and if it kept to the limit
+```
+
+Need more? `coevon trace "Order 42 was not found"` locates code behind an error or URL, `coevon entry` lists only what an AI tool needs to read next, and `coevon blocked` shows edits the guard refused and whether they link to your allowed files.
 
 ![coevon report](docs/demo/video/report-en.png)
 

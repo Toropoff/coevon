@@ -4,9 +4,9 @@
 
 [English](README.md) · **简体中文** · [Español](README.es.md) · [Français](README.fr.md) · [Русский](README.ru.md) · [العربية](README.ar.md)
 
-### 让普通人也能驾驭大型软件项目的 AI 可视化管理平台
+### 让普通人也能驾驭大型软件项目的开源共享模型交互（SMI）Harness
 
-**让小白有掌控感，让工程师有透明度，让 AI 有边界。** Coevon 把任意代码库变成看得懂、点得开的地图，帮你划定哪里能改，再用白话告诉你 AI 做了什么。事实来自本机的静态分析，不靠模型猜。可以配合 **Claude Code、Codex、Cursor** 等工具，在 **Windows、macOS、Linux** 上使用。
+**让小白有掌控感，让工程师有透明度，让 AI 有边界。** Coevon 把任意代码库变成人和 AI 共用的、看得懂且点得开的地图，帮你划定哪里能改，再用白话告诉你 AI 做了什么。事实来自本机的静态分析，不靠模型猜。可以配合 **Claude Code、Codex、Cursor** 等工具，在 **Windows、macOS、Linux** 上使用。
 
 [![CI](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml/badge.svg)](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/Release-v1.3.2-2EA44F?style=flat-square)](https://github.com/rockpunkgod/coevon/releases/tag/v1.3.2)
@@ -31,18 +31,26 @@
 
 ## 看得懂、改得稳、验得明
 
-四条命令走完一轮，三个系统都能用，不需要 AI 模型。
+一行装好（含命令行、三端原生桌面版和代码索引器，自动核验 SHA-256），在任意 Git 仓库里直接试用——不需要配置文件，也不用先登录 AI 账号：
 
 ```sh
-# 画出项目，打开地图
-coevon map .
-# 从报错、网址或堆栈找到背后的代码
-coevon trace "订单 42 不存在"
-# 只列出 AI 接下来需要读的内容
-coevon entry
-# 说明改了什么、可能影响哪里、有没有越界
-coevon report --allow src/orders --test "npm test"
+# macOS / Linux（不用 sudo，装在 ~/.local）
+curl -fsSL https://rockpunkgod.github.io/coevon/install.sh | sh
 ```
+
+```powershell
+# Windows（PowerShell）
+irm https://rockpunkgod.github.io/coevon/install.ps1 | iex
+```
+
+从这两条里任选一条开始——先看全图，或直接查 AI 刚才的改动：
+
+```sh
+coevon map .                                       # 画出项目，打开地图
+coevon report --allow src/orders --test "npm test" # 说明改了什么、可能影响哪里、有没有越界
+```
+
+需要更进一步时：`coevon trace "订单 42 不存在"` 从报错或网址追到对应代码，`coevon entry` 只列出 AI 下一步要读的内容，`coevon blocked` 查看被护栏拦下的编辑及其地图关联。
 
 ![coevon report](docs/demo/video/report-zh.png)
 
