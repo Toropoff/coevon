@@ -302,7 +302,11 @@ pub fn has_activity(view: &View, since: i64) -> bool {
     let Ok(Some(selection)) = Selection::load(view) else {
         return false;
     };
-    selection.widened.iter().any(|a| a.at >= since)
+    // Let the report surface a damaged approval journal instead of saying nothing happened.
+    let Ok(approvals) = approval::load(view, Some(&selection)) else {
+        return true;
+    };
+    approvals.iter().any(|a| a.at >= since)
         || log(view)
             .ok()
             .flatten()
@@ -433,14 +437,14 @@ pub fn run(view: &View, mut options: Options) -> Result<Value, String> {
         let _lock = guard::lock(view)?;
         let selection = Selection::load(view)?.ok_or_else(missing)?;
         let found = review(view, &selection, 0, &options.allow)?.ok_or_else(missing)?;
-        let approvals = found.approvals(view, &options)?;
+        let approvals = found.approvals(view, &selection, &options)?;
         Some(crate::setup::widen(view, selection, approvals)?)
     } else {
         Selection::load(view).ok().flatten()
     };
     let blocked = selection.as_ref().map(|s| found(view, s, 0)).transpose()?;
     let mut answer = json!({"allowed": options.allow, "blocked": blocked});
-    approval::include(&mut answer, selection.as_ref(), 0);
+    approval::include(&mut answer, &approval::load(view, selection.as_ref())?, 0);
     Ok(answer)
 }
 

@@ -1054,8 +1054,13 @@ fn an_approval_alone_survives_clear_and_reports_the_original_evidence() {
     assert_eq!(refused, fs::read_to_string(&log).unwrap());
     let saved: Value =
         serde_json::from_slice(&fs::read(log.with_file_name("selection.json")).unwrap()).unwrap();
-    assert_eq!(saved["widened"][0]["reason"], why);
-    assert!(saved["widened"][0].get("detail").is_none());
+    // Installed 1.3.2 hooks reject unknown selection fields, even after an upgrade.
+    assert!(saved.get("widened").is_none());
+    assert_eq!(saved["added"], json!(["fee.py"]));
+    let journal = log.with_file_name("widened.jsonl");
+    let receipt: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(receipt["reason"], why);
+    assert!(receipt.get("detail").is_none());
     assert!(!shop
         .coevon(&["blocked", "--allow", "fee.py"])
         .status
@@ -1112,6 +1117,7 @@ fn an_approval_alone_survives_clear_and_reports_the_original_evidence() {
     assert_eq!(shop.done(&["blocked"])["widenedCount"], 1);
     shop.done(LIMIT);
     assert_eq!(shop.done(&["blocked"])["widened"], json!([]));
+    assert!(!journal.exists());
     assert!(!shop.edits("fee.py"));
 }
 
@@ -1184,6 +1190,7 @@ fn approval_batches_require_every_original_link_and_a_valid_reason() {
     assert!(shop.edits("fee.py") && shop.edits("tax.py"));
     shop.done(&["init", "--agents", "--unprotect"]);
     assert!(!path.exists());
+    assert!(!path.with_file_name("widened.jsonl").exists());
     assert_eq!(shop.done(&["blocked"])["widenedCount"], 0);
 }
 
@@ -1221,17 +1228,11 @@ fn an_approval_that_cannot_be_saved_never_widens_the_limit() {
     let shop = approval_shop();
     assert!(!shop.edits("fee.py"));
     let path = shop.blocked_log().with_file_name("selection.json");
-    // A readable selection with room for just the two path additions, but not their receipt.
-    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let space = 4 * 1024 * 1024 - saved.to_string().len() - 64;
-    saved["command"] = format!(
-        "{}{}",
-        saved["command"].as_str().unwrap(),
-        "x".repeat(space)
-    )
-    .into();
-    let before = saved.to_string();
-    fs::write(&path, &before).unwrap();
+    let before = fs::read(&path).unwrap();
+    let journal = path.with_file_name("widened.jsonl");
+    // Even a hard link with an ordinary local name must never be treated as the journal.
+    shop.set("notes.txt", "");
+    fs::hard_link(shop.repo.join("notes.txt"), &journal).unwrap();
     assert!(shop.edits("pay.py"));
     assert_eq!(
         shop.done(&["blocked"])["blocked"]["connected"][0]["canAllow"],
@@ -1241,9 +1242,44 @@ fn an_approval_that_cannot_be_saved_never_widens_the_limit() {
         .coevon(&["blocked", "--allow", "fee.py"])
         .status
         .success());
-    assert!(fs::read_to_string(&path).unwrap() == before);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(shop.read("notes.txt"), "");
+    fs::remove_file(&journal).unwrap();
+    fs::write(&journal, b"{unfinished").unwrap();
+    assert!(!shop
+        .coevon(&["blocked", "--allow", "fee.py"])
+        .status
+        .success());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read(&journal).unwrap(), b"{unfinished");
     assert!(!shop.edits("fee.py"));
     assert_eq!(shop.done(&["blocked"])["widenedCount"], 0);
+}
+
+#[test]
+fn a_prepared_approval_is_invisible_until_the_selection_commits() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    shop.done(&["blocked", "--allow", "fee.py"]);
+    assert!(!shop.edits("tax.py"));
+    let path = shop.blocked_log().with_file_name("selection.json");
+    let before = fs::read(&path).unwrap();
+    shop.done(&["blocked", "--allow", "tax.py", "--reason", "interrupted"]);
+    // A writer killed after replacing the journal, before replacing the permission file.
+    fs::write(&path, before).unwrap();
+    let pending = shop.done(&["blocked"]);
+    assert_eq!(pending["widenedCount"], 1);
+    assert_eq!(pending["widened"][0]["file"], "fee.py");
+    assert_eq!(pending["blocked"]["connected"][0]["file"], "tax.py");
+    let report = shop.done(&["report", "--no-open", "--json"]);
+    assert_eq!(report["report"]["widenedCount"], 1);
+    assert!(!shop.edits("tax.py"));
+    let done = shop.done(&["blocked", "--allow", "tax.py", "--reason", "confirmed"]);
+    assert_eq!(done["widenedCount"], 2);
+    assert_eq!(done["widened"][0]["reason"], "confirmed");
+    let journal = fs::read_to_string(path.with_file_name("widened.jsonl")).unwrap();
+    assert_eq!(journal.lines().count(), 2);
+    assert!(!journal.contains("interrupted"));
 }
 
 #[test]
@@ -1525,11 +1561,8 @@ fn blocked_totals_include_connections_beyond_the_visible_rows() {
     assert_eq!(answer["widened"].as_array().unwrap().len(), 100);
     assert_eq!(answer["widened"][0]["file"], "caller104.py");
     assert!(answer["blocked"].is_null());
-    let saved: Value = serde_json::from_slice(
-        &fs::read(shop.blocked_log().with_file_name("selection.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(saved["widened"].as_array().unwrap().len(), 105);
+    let saved = fs::read_to_string(shop.blocked_log().with_file_name("widened.jsonl")).unwrap();
+    assert_eq!(saved.lines().count(), 105);
     let report = shop.done(&["report", "--no-open", "--json"]);
     assert_eq!(report["report"]["widenedCount"], 105);
     assert!(report["report"]["brief"]

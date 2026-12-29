@@ -5,7 +5,11 @@ use crate::quick::clean;
 use archmap_infra::i18n::{say, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
+
+pub(crate) fn location(view: &View) -> Result<PathBuf, String> {
+    archmap_infra::guide::index::local_file(view.ws, view.path, view.activity_root, "widened.jsonl")
+}
 
 #[derive(Clone, Copy, clap::ValueEnum, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -17,6 +21,7 @@ pub(super) enum Source {
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Approval {
+    limit: String,
     pub(super) at: i64,
     pub file: String,
     via: String,
@@ -32,6 +37,47 @@ pub struct Approval {
     event: String,
 }
 
+/// The journal is installed first. If the writer is killed between the two replacements,
+/// only files actually added to the saved limit have a committed receipt. The next write
+/// drops any unfinished batch. A legacy hook may also have reset the limit on its own.
+fn committed(text: &str, selection: &Selection) -> Result<Vec<Approval>, String> {
+    let limit = selection.limit_id();
+    let mut result = Vec::new();
+    for line in text.lines() {
+        let row: Approval =
+            serde_json::from_str(line).map_err(|e| format!("widened.jsonl: {e}"))?;
+        if row.limit == limit
+            && selection.added.contains(&row.file)
+            && selection.files.contains(&row.file)
+        {
+            result.push(row);
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn load(view: &View, selection: Option<&Selection>) -> Result<Vec<Approval>, String> {
+    let Some(selection) = selection.filter(|s| !s.added.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let text = crate::setup::read_managed(&location(view)?)?;
+    committed(text.as_deref().unwrap_or_default(), selection)
+}
+
+pub(crate) fn append(
+    old: Option<&str>,
+    selection: &Selection,
+    batch: &[Approval],
+) -> Result<String, String> {
+    let prior = committed(old.unwrap_or_default(), selection)?;
+    let mut lines = String::new();
+    for receipt in prior.iter().chain(batch) {
+        lines.push_str(&serde_json::to_string(receipt).map_err(|e| e.to_string())?);
+        lines.push('\n');
+    }
+    Ok(lines)
+}
+
 pub(super) fn reason(text: &str) -> Result<String, String> {
     let note = text.trim();
     if note.is_empty() || note.chars().count() > 240 || clean(text) != text {
@@ -44,9 +90,11 @@ impl Review {
     pub(super) fn approvals(
         &self,
         view: &View,
+        selection: &Selection,
         options: &Options,
     ) -> Result<Vec<Approval>, String> {
         let at = chrono::Utc::now().timestamp();
+        let limit = selection.limit_id();
         // A local account label, not a verified identity. Never take it from the project's Git config.
         let actor = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" })
             .ok()
@@ -60,6 +108,7 @@ impl Review {
                 }
                 let seen = &self.files[file];
                 Ok(Approval {
+                    limit: limit.clone(),
                     at,
                     file: file.clone(),
                     via: self.joined[file].clone(),
@@ -112,11 +161,8 @@ impl Approval {
 }
 
 /// Keep approvals visible even when the last pending file was allowed or the refusals were cleared.
-pub(crate) fn include(answer: &mut Value, selection: Option<&Selection>, since: i64) {
-    let receipts = selection
-        .into_iter()
-        .flat_map(|s| s.widened.iter().rev())
-        .filter(|a| a.at >= since);
+pub(crate) fn include(answer: &mut Value, approvals: &[Approval], since: i64) {
+    let receipts = approvals.iter().rev().filter(|a| a.at >= since);
     let mut count = 0;
     let mut rows = Vec::new();
     for receipt in receipts {
@@ -134,7 +180,8 @@ pub(crate) fn include(answer: &mut Value, selection: Option<&Selection>, since: 
 /// The Stop hook needs to notice an approval even if it changed no project files.
 pub(crate) fn latest(view: &View) -> Option<String> {
     let selection = Selection::load(view).ok()??;
-    let last = selection.widened.last()?;
+    let approvals = load(view, Some(&selection)).ok()?;
+    let last = approvals.last()?;
     Some(archmap_infra::evidence::digest(
         &serde_json::to_vec(last).ok()?,
     ))

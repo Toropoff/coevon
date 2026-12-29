@@ -42,6 +42,7 @@ pub fn local_file(
             | "selection.json"
             | "selection.lock"
             | "blocked.jsonl"
+            | "widened.jsonl"
             | "finish.json"
             | "finish.lock"
             | "finish-state.json"

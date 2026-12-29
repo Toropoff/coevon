@@ -7,6 +7,7 @@ pub(crate) use mcp::{codex_mcp, verify_mcp};
 pub(crate) use plan::{open_append, read as read_managed, read_bytes as read_managed_bytes};
 
 use super::{
+    blocked::{self, approval},
     connect::{self, Client},
     finish::{self, Watch},
     guard::{self, Selection},
@@ -370,15 +371,18 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
         to_text(if new.is_some() { &new } else { &saved })
     })?;
     if new.is_some() || (removing && before.is_some()) {
-        // Include the old refusals in the preview and roll them back if a hook fails its probe.
-        let retire =
-            super::blocked::location(view).and_then(|path| plan.change(path, |_| Ok(None)));
-        if let Err(problem) = retire {
-            // A damaged log must not prevent a person from disconnecting the hooks.
-            if !removing {
-                return Err(problem);
+        // Retire both journals with this limit. A failed hook probe restores both.
+        for (name, path) in [
+            ("blocked.jsonl", blocked::location(view)),
+            ("widened.jsonl", approval::location(view)),
+        ] {
+            if let Err(problem) = path.and_then(|path| plan.change(path, |_| Ok(None))) {
+                // A damaged log must not prevent a person from disconnecting the hooks.
+                if !removing {
+                    return Err(problem);
+                }
+                eprintln!("{name}: {problem}");
             }
-            eprintln!("blocked.jsonl: {problem}");
         }
     }
     if !options.preview {
@@ -414,13 +418,18 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
 pub(crate) fn widen(
     view: &View,
     mut selection: Selection,
-    approvals: Vec<crate::blocked::Approval>,
+    approvals: Vec<blocked::Approval>,
 ) -> Result<Selection, String> {
     let before = to_text(&Some(&selection))?;
-    for approval in approvals {
-        selection.add(view, approval)?;
-    }
     let mut plan = Plan::default();
+    // Prepare the journal first. Replacing selection.json commits the batch for both old and
+    // new hooks. Plan rolls back the journal if installing or verifying the selection fails.
+    plan.change(approval::location(view)?, |old| {
+        approval::append(old, &selection, &approvals).map(Some)
+    })?;
+    for approval in approvals {
+        selection.add(view, &approval.file)?;
+    }
     plan.change(guard::location(view)?, |old| {
         if old != before.as_deref() {
             return Err(plan::conflict());

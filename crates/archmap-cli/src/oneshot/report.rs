@@ -389,6 +389,7 @@ pub fn write(
     routes.sort_by_key(|r| (r.len(), r.clone()));
     routes.dedup();
     let blocked = change.blocked(view, selection);
+    let approvals = blocked::approval::load(view, selection)?;
     // Attribute the changed lines, links and scope to the bytes that were
     // present before a command can reformat, restore or reorder the files.
     // The requested folder can differ from the root named by the map.
@@ -420,7 +421,7 @@ pub fn write(
         "routes": routes.into_iter().take(12).collect::<Vec<_>>(),
         "blocked": blocked,
     });
-    blocked::approval::include(&mut report, selection, change.since);
+    blocked::approval::include(&mut report, &approvals, change.since);
     for row in report["widened"].as_array_mut().into_iter().flatten() {
         row["file"] = in_map(&root, row["file"].as_str().unwrap_or_default()).into();
     }
