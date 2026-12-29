@@ -13,7 +13,7 @@ use crate::ui::kit::{self, LabelExt};
 use crate::{col, row, tr, version};
 use adw::prelude::*;
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub struct Changes {
@@ -24,6 +24,7 @@ pub struct Changes {
     /// What the guard refused the connected tools, on the map it was asked for, and what it was last asked about.
     blocked: RefCell<Option<(String, Blocked)>>,
     asked: RefCell<String>,
+    request: Cell<u64>,
 }
 
 fn on_map(id: &str) -> gtk::Button {
@@ -170,6 +171,7 @@ impl Changes {
             focus: Default::default(),
             blocked: Default::default(),
             asked: Default::default(),
+            request: Cell::new(0),
         }
     }
     /// The page is turned to: the guard may have refused something since.
@@ -183,14 +185,27 @@ impl Changes {
             return;
         }
         *self.asked.borrow_mut() = about;
+        let request = self.request.get() + 1;
+        self.request.set(request);
         let d = d.clone();
         kit::go(async move {
-            let found = blocked::read(&d, &[]).await.unwrap_or_default();
-            app().pages().changes.set_blocked(&d, found);
+            let found = blocked::read(&d, &[], None).await.unwrap_or_default();
+            let a = app();
+            let changes = &a.pages().changes;
+            if request == changes.request.get() {
+                changes.set_blocked(&d, found);
+            }
         });
     }
     pub fn set_blocked(&self, d: &MapData, found: Option<Blocked>) {
-        let found = found.map(|b| (d.path.clone(), b));
+        if app()
+            .data()
+            .is_none_or(|current| current.path != d.path || current.repo() != d.repo())
+        {
+            return;
+        }
+        self.request.set(self.request.get() + 1);
+        let found = found.map(|b| (version!(d.path, d.repo()), b));
         if *self.blocked.borrow() != found {
             *self.blocked.borrow_mut() = found;
             self.refresh();
@@ -208,7 +223,7 @@ impl Changes {
             return;
         };
         let w = a.host.get::<WorkspaceState>("workspace");
-        self.look_for_blocked(&d, version!(d.path, d.doc.revision, w));
+        self.look_for_blocked(&d, version!(d.path, d.repo(), d.doc.revision, w));
         let map = a
             .host
             .get::<ProjectState>("project")
@@ -239,7 +254,7 @@ impl Changes {
             .blocked
             .borrow()
             .as_ref()
-            .filter(|(map, _)| *map == d.path)
+            .filter(|(map, _)| *map == version!(d.path, d.repo()))
             .map(|(_, b)| b.clone());
         // First: a file let in now is there for the tool's next edit.
         let show = |mut cards: Vec<Item>| {
@@ -247,9 +262,11 @@ impl Changes {
                 let d = d.clone();
                 cards.insert(
                     0,
-                    item("blocked", format!("{}{b:?}", version!(d.path)), move || {
-                        blocked::card(&d, &b)
-                    }),
+                    item(
+                        "blocked",
+                        format!("{}{b:?}", version!(d.path, d.repo())),
+                        move || blocked::card(&d, &b),
+                    ),
                 );
             }
             self.rows.show(cards);

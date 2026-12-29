@@ -11,6 +11,7 @@ import CoevonCore
     /// What the guard refused the connected tools, on the map it was asked for, and what it was last asked about.
     private var blocked: (map: String, found: Blocked.Found)?
     private var asked = ""
+    private var request = 0
 
     init() { root = col(0, head.root, Kit.pageBody(rows.root, 960).growDown()) }
 
@@ -25,11 +26,19 @@ import CoevonCore
     private func lookForBlocked(_ d: MapData, _ about: String) {
         if asked == about { return }
         asked = about
-        go { [self] in set(blocked: (try? await Blocked.read(d)) ?? nil, on: d) }
+        request += 1
+        let sent = request
+        go { [self] in
+            let found = try? await Blocked.read(d)
+            if sent == request { set(blocked: found, on: d) }
+        }
     }
     func set(blocked found: Blocked.Found?, on d: MapData) {
-        if blocked?.found == found, found == nil || blocked?.map == d.path { return }
-        blocked = found.map { (d.path, $0) }
+        guard app.data?.path == d.path, app.data?.repo == d.repo else { return }
+        request += 1
+        let key = version(d.path, d.repo)
+        if blocked?.found == found, found == nil || blocked?.map == key { return }
+        blocked = found.map { (key, $0) }
         refresh()
     }
     func refresh() {
@@ -38,7 +47,7 @@ import CoevonCore
             return rows.clear()
         }
         let state = app.host.workspace
-        lookForBlocked(d, version(d.path, d.doc.revision, state))
+        lookForBlocked(d, version(d.path, d.repo, d.doc.revision, state))
         var sub = ""
         if let w = state, w.problem == nil, w.files > 0 {
             sub = tr("changes-sub", ["files": w.files, "steps": w.steps.count])
@@ -49,8 +58,8 @@ import CoevonCore
 
         // First: a file let in now is there for the tool's next edit.
         var cards: [Item] = []
-        if let b = blocked, b.map == d.path {
-            cards.append(Item("blocked", version(d.path, b.found)) { Blocked.card(d, b.found) })
+        if let b = blocked, b.map == version(d.path, d.repo) {
+            cards.append(Item("blocked", version(b.map, b.found)) { Blocked.card(d, b.found) })
         }
         func nothing(_ icon: String, _ words: String, _ more: String) {
             rows.show(cards + [Item("none", version(words, more)) { Kit.empty(icon, words, more) }])

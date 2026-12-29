@@ -57,11 +57,16 @@ public sealed partial class ChangesPage : UserControl
         sub.Text = "";
         sub.Visibility = Visibility.Collapsed;
         if (d == null) { rows.Clear(); return; }
-        _ = LookForBlocked(d, KeyedStack.Version(d.MapPath, d.Doc.Revision, w));
+        _ = LookForBlocked(d, KeyedStack.Version(d.MapPath, d.Repo, d.Doc.Revision, w, Tr.Current));
         var cards = new List<(string Key, string Version, Func<UIElement> Build)>();
         // First: a file let in now is there for the tool's next edit.
-        if (blocked is { } refused && blockedMap == d.MapPath)
-            cards.Add(("blocked", KeyedStack.Version(d.MapPath, refused), () => BlockedCard(d, refused)));
+        if (blocked is { } review && blockedMap == KeyedStack.Version(d.MapPath, d.Repo))
+        {
+            if (review.Blocked is { } refused)
+                cards.Add(("blocked", KeyedStack.Version(blockedMap, refused), () => BlockedCard(d, refused)));
+            if (review.Widened is { Count: > 0 } allowed)
+                cards.Add(("widened", KeyedStack.Version(blockedMap, allowed, review.WidenedCount), () => WidenedCard(allowed, review.WidenedCount)));
+        }
         // With nothing else to say, the middle of the page says why, or a line below what was refused.
         void Nothing(string glyph, string words, string more)
         {

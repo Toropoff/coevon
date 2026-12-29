@@ -85,6 +85,8 @@ struct Seen {
     /// A refused edit does not change the working tree.
     #[serde(default)]
     blocked: Option<String>,
+    #[serde(default)]
+    widened: Option<String>,
 }
 
 impl Seen {
@@ -148,6 +150,7 @@ pub fn begin(
         files,
         during_test: Files::new(),
         blocked: blocked::latest(view),
+        widened: blocked::approval::latest(view),
     }
     .save(view)
 }
@@ -272,9 +275,11 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
         });
     let mut open = changed(repo, &head)?;
     let blocked = blocked::latest(view);
+    let widened = blocked::approval::latest(view);
     if seen.base == head
         && seen.files == open
         && seen.blocked == blocked
+        && seen.widened == widened
         && seen.during_test.is_empty()
     {
         return Ok(None);
@@ -300,8 +305,9 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
     };
     now.retain(|file, content| in_view(file) && seen.files.get(file) != Some(content));
     let new_refusal = blocked.is_some() && blocked != seen.blocked;
+    let new_approval = widened.is_some() && widened != seen.widened;
     let mut during_test = Files::new();
-    let said = if !now.is_empty() || new_refusal {
+    let said = if !now.is_empty() || new_refusal || new_approval {
         // Older setup versions could save an empty command. Keep reporting
         // these changes without claiming a test ran or passing a rejected
         // argument to the child. Keep the original hook timeout for removal.
@@ -337,6 +343,7 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
         during_test,
         base: head,
         blocked,
+        widened,
     }
     .save(view)?;
     Ok(said)
@@ -526,6 +533,10 @@ fn told(made: &Value, during_test: &Files) -> String {
             "finish-blocked",
             &[("count", &count), ("connected", joined)],
         ));
+    }
+    // Only the count goes to a connected tool. Keep the account label and review note local.
+    if let Some(count) = report["widenedCount"].as_u64().filter(|n| *n > 0) {
+        lines.push(say("finish-widened", &[("count", &count)]));
     }
     lines.push(if report["test"].is_null() {
         say("finish-no-test", &[])

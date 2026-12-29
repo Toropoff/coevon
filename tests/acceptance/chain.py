@@ -555,10 +555,15 @@ class Window(Chain):
 
     def see_let_in(self):
         expect(self.refused_files() == [[], ["src/orders.py"]], "one file is let in")
+        self.approved = json.loads(self.engine("blocked").stdout)["widened"]
+        receipt, = self.approved
+        expect(receipt["file"] == "web/refund_page.py" and receipt["source"] == "desktop"
+               and receipt["via"] and receipt["reason"] == "Show refund status", "the window recorded the approval")
         expect(self.may_edit("web/refund_page.py") and self.may_edit("src/refunds.py"), "the tool can change it from now on")
 
     def see_cleared(self):
-        expect(self.refused_files() == [[], []], "the records are gone")
+        expect(self.refused_files() == [[], []], "the refusals are gone")
+        expect(json.loads(self.engine("blocked").stdout)["widened"] == self.approved, "clearing keeps the approval")
         expect(self.may_edit("web/refund_page.py") and not self.may_edit("src/orders.py"), "and the limit is what it was")
 
     def see_untouched(self):

@@ -5,13 +5,19 @@ see web/refund_page.py
 see @viewer-blocked-other
 see src/orders.py
 check stopped
+fill @blocked-reason-placeholder | Show refund status
 click @blocked-allow
 said web/refund_page.py
-gone web/refund_page.py
 gone @blocked-allow
+see @viewer-widened-title
+see web/refund_page.py
+see Show refund status
+see @blocked-source-desktop
 see src/orders.py
 check let-in
 click @blocked-clear
 gone @blocked-title
+see @viewer-widened-title
+see Show refund status
 check cleared
 close

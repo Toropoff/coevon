@@ -411,10 +411,14 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
 }
 
 /// The caller holds the selection lock from checking the recorded refusals through this write.
-pub(crate) fn widen(view: &View, mut selection: Selection, files: &[String]) -> Result<(), String> {
+pub(crate) fn widen(
+    view: &View,
+    mut selection: Selection,
+    approvals: Vec<crate::blocked::Approval>,
+) -> Result<Selection, String> {
     let before = to_text(&Some(&selection))?;
-    for file in files {
-        selection.add(view, file)?;
+    for approval in approvals {
+        selection.add(view, approval)?;
     }
     let mut plan = Plan::default();
     plan.change(guard::location(view)?, |old| {
@@ -428,7 +432,8 @@ pub(crate) fn widen(view: &View, mut selection: Selection, files: &[String]) -> 
             return Err(say("guide-agent-stale", &[]));
         }
         Ok(())
-    })
+    })?;
+    Ok(selection)
 }
 
 fn edit_hook(selection: &Selection) -> Hook<'_> {

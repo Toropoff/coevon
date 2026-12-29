@@ -3,6 +3,7 @@
 //! what else may behave differently. It says whether the change stayed inside the files that were allowed, and whether
 //! the person's own test passed, and leaves the verdict on whether the change is right to them. No model is used.
 use super::Below;
+use crate::{blocked, guard::Selection, quick::View};
 use archmap_core::MapDocument;
 use archmap_infra::{
     changes::{self, Ranges},
@@ -181,13 +182,13 @@ impl Change {
         self.files.is_empty()
     }
 
-    pub fn has_blocked(&self, view: &crate::quick::View) -> bool {
-        crate::blocked::has_pending(view, self.since)
+    pub fn has_guard_activity(&self, view: &View) -> bool {
+        blocked::has_activity(view, self.since)
     }
 
     /// The edits the guard refused since the commit compared with, with the files as the map names them.
-    fn blocked(&self, view: &crate::quick::View) -> Option<Value> {
-        let mut blocked = crate::blocked::found(view, self.since).ok()??;
+    fn blocked(&self, view: &View, selection: Option<&Selection>) -> Option<Value> {
+        let mut blocked = blocked::found(view, selection?, self.since).ok()??;
         let root = root_of(view.ws);
         for key in ["connected", "other"] {
             for row in blocked[key].as_array_mut().into_iter().flatten() {
@@ -272,7 +273,7 @@ fn run(test: &str, ws: &Workspace) -> Result<Value, String> {
 }
 
 /// Whether the change stayed inside what was allowed.
-fn scope(change: &Change, view: &crate::quick::View) -> Value {
+fn scope(change: &Change, view: &View, selection: &Result<Option<Selection>, String>) -> Value {
     let judge = |inside: &dyn Fn(&str) -> bool| {
         let out: Vec<_> = change
             .files
@@ -296,7 +297,7 @@ fn scope(change: &Change, view: &crate::quick::View) -> Value {
             })
         });
     }
-    match crate::guard::Selection::load(view) {
+    match selection {
         Ok(Some(selection)) => judge(&|file| {
             // An agent that rewrites its own rules is worth knowing about, so only what setup left is taken as known.
             selection.covers(file, || {
@@ -374,7 +375,10 @@ pub fn write(
         Some(index) => affected(&touched, index, below, &root)?,
         None => Vec::new(),
     };
-    let mut scope = scope(change, view);
+    // The scope verdict, pending files and receipts must describe the same saved limit.
+    let selection = Selection::load(view);
+    let mut scope = scope(change, view, &selection);
+    let selection = selection.as_ref().ok().and_then(Option::as_ref);
     if let Some(out) = scope["out"].as_array_mut() {
         for file in out {
             *file = in_map(&root, file.as_str().unwrap_or_default()).into();
@@ -384,7 +388,7 @@ pub fn write(
     let mut routes = routes(change, &touched, view)?;
     routes.sort_by_key(|r| (r.len(), r.clone()));
     routes.dedup();
-    let blocked = change.blocked(view);
+    let blocked = change.blocked(view, selection);
     // Attribute the changed lines, links and scope to the bytes that were
     // present before a command can reformat, restore or reorder the files.
     // The requested folder can differ from the root named by the map.
@@ -416,6 +420,10 @@ pub fn write(
         "routes": routes.into_iter().take(12).collect::<Vec<_>>(),
         "blocked": blocked,
     });
+    blocked::approval::include(&mut report, selection, change.since);
+    for row in report["widened"].as_array_mut().into_iter().flatten() {
+        row["file"] = in_map(&root, row["file"].as_str().unwrap_or_default()).into();
+    }
     if !change.split_index.is_empty() {
         report["splitIndex"] = json!(change
             .split_index
@@ -603,6 +611,25 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
     }
     for (title, rows, count) in crate::blocked::told(&report["blocked"], SAID) {
         section(title, rows, count);
+    }
+    let widened = list(&report["widened"]);
+    if !widened.is_empty() {
+        let rows = widened
+            .iter()
+            .take(SAID)
+            .map(|row| {
+                format!(
+                    "{}  · {}",
+                    crate::quick::clean(&text(&row["file"])),
+                    text(&row["detail"])
+                )
+            })
+            .collect();
+        section(
+            "viewer-widened-title",
+            rows,
+            report["widenedCount"].as_u64().unwrap_or_default() as usize,
+        );
     }
     section("viewer-report-test", vec![tested(&report["test"])], 0);
     let affected: Vec<_> = list(&report["affected"])

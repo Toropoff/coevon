@@ -47,7 +47,9 @@ enum Engine {
         guard let v = await aside({ JSON(parsing: text).map(make) }) else { throw Problem(tr("engine-reading-map-failed-engine")) }
         return v
     }
-    static func query(_ map: String, _ args: [String]) async throws -> JSON { try await read(try await run(map, args)) { $0 } }
+    static func query(_ map: String, _ args: [String], input: String? = nil) async throws -> JSON {
+        try await read(try await run(map, args, input: input)) { $0 }
+    }
 
     static func load(_ map: String, repo: String?) async throws -> MapData {
         try await read(try await run(map, ["export"] + (repo.map { ["--repo", $0] } ?? []))) { MapData(MapDoc($0), path: map) }

@@ -2127,6 +2127,14 @@ function renderReport() {
     }
   }
   if (r.blocked) wrap.append(el('div', { class: 'note', text: say('viewer-blocked-note') }));
+  if (r.widened && r.widened.length) {
+    const rows = el('div', { class: 'rows' });
+    for (const a of r.widened) rows.append(el('div', { class: 'place card' },
+      el('bdi', { class: 'name', text: a.file }), el('div', { class: 'note', text: a.detail })));
+    if (r.widenedCount > r.widened.length) rows.append(el('div', { class: 'note',
+      text: say('oneshot-problems-more', { count: r.widenedCount - r.widened.length }) }));
+    wrap.append(section(say('viewer-widened-title'), rows));
+  }
   const t = r.test;
   wrap.append(section(say('viewer-report-test'), el('div', { class: 'answer card' + (t && !t.passed ? ' bad' : ''), text: !t ? say('viewer-report-test-none')
     : t.passed ? say('viewer-report-test-ok', { command: t.command, seconds: t.seconds }) : say('viewer-report-test-bad', { command: t.command, code: t.code ?? '?' }) })));

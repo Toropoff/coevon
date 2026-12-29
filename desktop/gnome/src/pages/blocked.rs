@@ -12,20 +12,51 @@ use adw::prelude::*;
 use std::rc::Rc;
 
 records! {
-    Blocked { count: usize, connected_count: Option<usize>, connected: Vec<BlockedFile>, other: Vec<BlockedFile> }
+    Pending { count: usize, connected_count: Option<usize>, connected: Vec<BlockedFile>, other: Vec<BlockedFile> }
     BlockedFile { file: String, count: usize, ops: Vec<String>, via: Option<String>, can_allow: bool }
-    Answer { blocked: Option<Blocked> }
+    Approval { file: String, detail: String }
+    Blocked { blocked: Option<Pending>, widened: Vec<Approval>, widened_count: usize }
 }
 
-/// Asks the engine, which leaves out what has been allowed since.
-pub async fn read(d: &MapData, more: &[&str]) -> Result<Option<Blocked>, String> {
+pub async fn read(
+    d: &MapData,
+    more: &[&str],
+    reason: Option<String>,
+) -> Result<Option<Blocked>, String> {
     let mut args = Vec::from(args!["--repo", d.repo(), "blocked"]);
     args.extend(more.iter().map(|a| (*a).to_owned()));
-    Ok(Answer::take(engine::query(&d.path, &args).await?).blocked)
+    if reason.is_some() {
+        args.push("--reason-stdin".into());
+    }
+    let review = Blocked::take(engine::query_with_input(&d.path, &args, reason).await?);
+    Ok((review.blocked.is_some() || !review.widened.is_empty()).then_some(review))
+}
+
+pub fn card(d: &Rc<MapData>, review: &Blocked) -> gtk::Widget {
+    let cards = col![12];
+    if let Some(b) = &review.blocked {
+        cards.append(&pending(d, b));
+    }
+    if !review.widened.is_empty() {
+        let all = col![10; kit::strong(&tr!("viewer-widened-title"))];
+        for file in &review.widened {
+            all.append(
+                &col![2; kit::mono(&file.file).selectable(), kit::hint(&file.detail).selectable()],
+            );
+        }
+        if review.widened_count > review.widened.len() {
+            all.append(&kit::hint(&tr!(
+                "oneshot-problems-more",
+                count = review.widened_count - review.widened.len()
+            )));
+        }
+        cards.append(&kit::card(&all));
+    }
+    cards.upcast()
 }
 
 /// All of them, with a button on each file that can be let in.
-pub fn card(d: &Rc<MapData>, b: &Blocked) -> gtk::Widget {
+fn pending(d: &Rc<MapData>, b: &Pending) -> gtk::Widget {
     let count = tr!(
         "blocked-files",
         count = b.count,
@@ -34,7 +65,7 @@ pub fn card(d: &Rc<MapData>, b: &Blocked) -> gtk::Widget {
     let at = d.clone();
     let clear = kit::ghost_slow("edit-clear-symbolic", &tr!("blocked-clear"), move || {
         let at = at.clone();
-        async move { change(&at, &["--clear"], None).await }
+        async move { change(&at, &["--clear"], None, None).await }
     });
     kit::tip(&clear, &tr!("blocked-clear-tip"));
     let all = col![10; kit::split(&col![2; kit::strong(&tr!("blocked-title")), kit::hint(&count)], &clear)];
@@ -82,19 +113,43 @@ fn row(d: &Rc<MapData>, f: &BlockedFile) -> gtk::Widget {
         move || app().open_code_at(&file, 1),
     );
     let (at, file) = (d.clone(), f.file.clone());
+    let label = tr!("blocked-reason-placeholder");
+    let reason = kit::entry("", &label);
+    reason.update_property(&[gtk::accessible::Property::Label(&label)]);
+    words.append(&reason);
     let allow = kit::secondary_slow("list-add-symbolic", &tr!("blocked-allow"), move || {
         let (at, file) = (at.clone(), file.clone());
-        async move { change(&at, &["--allow", &file], Some(&file)).await }
+        let note = reason.text().trim().to_owned();
+        let note = (!note.is_empty()).then_some(note);
+        async move {
+            change(
+                &at,
+                &[&format!("--allow={file}"), "--source=desktop"],
+                Some(&file),
+                note,
+            )
+            .await
+        }
     });
     kit::tip(&allow, &tr!("blocked-allow-tip"));
     kit::split(&words, &wrap![&see, &allow]).upcast()
 }
 
 /// Changes the limit or the records, and shows what is left.
-async fn change(d: &Rc<MapData>, what: &[&str], allowed: Option<&str>) -> bool {
+async fn change(
+    d: &Rc<MapData>,
+    what: &[&str],
+    allowed: Option<&str>,
+    reason: Option<String>,
+) -> bool {
     let a = app();
-    match read(d, what).await {
+    match read(d, what, reason).await {
         Ok(left) => {
+            if a.data()
+                .is_none_or(|current| current.path != d.path || current.repo() != d.repo())
+            {
+                return true;
+            }
             if let Some(file) = allowed {
                 a.message(&tr!("blocked-allowed", file = file), false);
             }

@@ -174,7 +174,7 @@ enum Command {
     Index,
     /// Check structured edits against explicitly selected files (0 allow, 2 deny).
     Guard(guard::Options),
-    /// List the edits the guard refused, as JSON: the files joined on the map to an allowed one, and the others
+    /// List pending refusals and files explicitly allowed under the current limit, as JSON
     Blocked(blocked::Options),
     /// Refuse a commit that holds files outside the allowed ones. Run by the project's pre-commit hook.
     #[command(hide = true)]

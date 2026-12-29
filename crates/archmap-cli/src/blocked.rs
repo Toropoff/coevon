@@ -2,7 +2,9 @@
 //! that the person can see what a tool reached for and widen the limit on purpose. A file joined on the map to an
 //! allowed one says the limit was probably drawn too tight; one with no direct link, that the tool probably drifted.
 //! The tools don't say why they wanted a file, and nothing here guesses.
+pub(crate) mod approval;
 use super::{guard, guard::Selection, quick::View};
+pub use approval::Approval;
 use archmap_infra::{guide, i18n::say};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +28,15 @@ pub struct Options {
     /// Let this refused file be edited too. Only one joined on the map to an allowed file. Can be given more than once
     #[arg(long, value_name = "FILE", conflicts_with = "clear")]
     allow: Vec<String>,
-    /// Forget the refused edits recorded so far
+    /// Record why these files are needed (one line, up to 240 characters). Included in local reports
+    #[arg(long, visible_alias = "note", requires = "allow", value_parser = approval::reason)]
+    reason: Option<String>,
+    /// Read the reason from standard input instead of the command line
+    #[arg(long, requires = "allow", conflicts_with = "reason")]
+    reason_stdin: bool,
+    #[arg(long, hide = true, requires = "allow", value_enum)]
+    source: Option<approval::Source>,
+    /// Forget the refused edits. Keeps the current limit and its approvals
     #[arg(long)]
     clear: bool,
 }
@@ -266,26 +276,15 @@ fn clear(view: &View) -> Result<(), String> {
 struct Seen {
     count: usize,
     at: i64,
+    event: String,
     ops: BTreeSet<Op>,
     tools: BTreeSet<String>,
     rule: String,
 }
 
-/// Keep the selection used to check the links. A concurrent change to it invalidates the offer.
 struct Review {
-    selection: Selection,
     files: BTreeMap<String, Seen>,
     joined: BTreeMap<String, String>,
-}
-
-fn records(view: &View) -> Result<Option<(Selection, Vec<u8>)>, String> {
-    let Some(bytes) = log(view)? else {
-        return Ok(None);
-    };
-    let Ok(Some(selection)) = Selection::load(view) else {
-        return Ok(None);
-    };
-    Ok(Some((selection, bytes)))
 }
 
 fn pending<'a>(
@@ -299,25 +298,36 @@ fn pending<'a>(
 }
 
 /// An otherwise empty report needs only an existence check here. Resolve the links once, when building the page.
-pub fn has_pending(view: &View, since: i64) -> bool {
-    records(view)
-        .ok()
-        .flatten()
-        .is_some_and(|(selection, bytes)| pending(&bytes, &selection, since).next().is_some())
+pub fn has_activity(view: &View, since: i64) -> bool {
+    let Ok(Some(selection)) = Selection::load(view) else {
+        return false;
+    };
+    selection.widened.iter().any(|a| a.at >= since)
+        || log(view)
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| pending(&bytes, &selection, since).next().is_some())
 }
 
-fn review(view: &View, since: i64, only: &[String]) -> Result<Option<Review>, String> {
-    let Some((selection, bytes)) = records(view)? else {
+fn review(
+    view: &View,
+    selection: &Selection,
+    since: i64,
+    only: &[String],
+) -> Result<Option<Review>, String> {
+    let Some(bytes) = log(view)? else {
         return Ok(None);
     };
     let only: BTreeSet<_> = only.iter().collect();
     let mut files: BTreeMap<String, Seen> = BTreeMap::new();
-    for a in pending(&bytes, &selection, since) {
-        if !only.is_empty() && !only.contains(&a.file) {
+    for a in pending(&bytes, selection, since) {
+        // Only refused edits can be approved. Never attribute a refused deletion or move to that decision.
+        if !only.is_empty() && (a.op != Op::Edit || !only.contains(&a.file)) {
             continue;
         }
         let seen = files.entry(a.file).or_insert_with(|| Seen {
             at: a.at,
+            event: a.event,
             rule: a.rule,
             ..Seen::default()
         });
@@ -342,11 +352,7 @@ fn review(view: &View, since: i64, only: &[String]) -> Result<Option<Review>, St
     ) {
         joined.extend(links);
     }
-    Ok(Some(Review {
-        selection,
-        files,
-        joined,
-    }))
+    Ok(Some(Review { files, joined }))
 }
 
 impl Review {
@@ -361,8 +367,8 @@ impl Review {
 }
 
 /// Bound display work independently from the totals and the files eligible for explicit approval.
-pub fn found(view: &View, since: i64) -> Result<Option<Value>, String> {
-    let Some(review) = review(view, since, &[])? else {
+pub fn found(view: &View, selection: &Selection, since: i64) -> Result<Option<Value>, String> {
+    let Some(review) = review(view, selection, since, &[])? else {
         return Ok(None);
     };
     let count = review.files.len();
@@ -390,7 +396,7 @@ pub fn found(view: &View, since: i64) -> Result<Option<Value>, String> {
     ))
 }
 
-pub fn run(view: &View, options: Options) -> Result<Value, String> {
+pub fn run(view: &View, mut options: Options) -> Result<Value, String> {
     if (options.clear || !options.allow.is_empty())
         && std::env::var_os("ARCHMAP_TASK_REPO").is_some()
     {
@@ -399,7 +405,25 @@ pub fn run(view: &View, options: Options) -> Result<Value, String> {
     if options.clear {
         clear(view)?;
     }
-    if let Some(first) = options.allow.first() {
+    // Read before taking the writer lock. A slow pipe must never delay a guard.
+    if options.reason_stdin {
+        let mut text = String::new();
+        io::stdin()
+            .take(4097)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() > 4096 {
+            return Err(say("blocked-reason-invalid", &[]));
+        }
+        let line = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text);
+        options.reason = Some(approval::reason(line)?);
+    }
+    let mut unique = BTreeSet::new();
+    options.allow.retain(|file| unique.insert(file.clone()));
+    let selection = if let Some(first) = options.allow.first() {
         let missing = || say("blocked-not-offered", &[("file", first)]);
         if !location(view)?.is_file() {
             return Err(missing());
@@ -407,15 +431,17 @@ pub fn run(view: &View, options: Options) -> Result<Value, String> {
         // Check just the requested files under the writer lock. Clearing the log or changing the selection
         // cannot interleave with this approval. Every file must qualify under the original selection.
         let _lock = guard::lock(view)?;
-        let found = review(view, 0, &options.allow)?.ok_or_else(missing)?;
-        for file in &options.allow {
-            if !found.can_allow(view, file) {
-                return Err(say("blocked-not-offered", &[("file", file)]));
-            }
-        }
-        crate::setup::widen(view, found.selection, &options.allow)?;
-    }
-    Ok(json!({"allowed": options.allow, "blocked": found(view, 0)?}))
+        let selection = Selection::load(view)?.ok_or_else(missing)?;
+        let found = review(view, &selection, 0, &options.allow)?.ok_or_else(missing)?;
+        let approvals = found.approvals(view, &options)?;
+        Some(crate::setup::widen(view, selection, approvals)?)
+    } else {
+        Selection::load(view).ok().flatten()
+    };
+    let blocked = selection.as_ref().map(|s| found(view, s, 0)).transpose()?;
+    let mut answer = json!({"allowed": options.allow, "blocked": blocked});
+    approval::include(&mut answer, selection.as_ref(), 0);
+    Ok(answer)
 }
 
 /// The refused edits in plain words, one line for each file, under a heading for each kind.

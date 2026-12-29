@@ -80,7 +80,14 @@ macro_rules! args {
 }
 
 pub async fn query(map: &str, args: &[String]) -> Result<Value, String> {
-    let text = run(map, args, None).await?;
+    query_with_input(map, args, None).await
+}
+pub async fn query_with_input(
+    map: &str,
+    args: &[String],
+    input: Option<String>,
+) -> Result<Value, String> {
+    let text = run(map, args, input).await?;
     read(text).await
 }
 /// Large maps can carry thousands of source locations, so their JSON is read off the window's thread.

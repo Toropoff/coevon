@@ -299,14 +299,15 @@ fn open_on(
         Ask::Trace(request) => Topic::Trace(trace::symptom(request.text.as_deref())?),
         Ask::Report(request) => {
             let change = report::Change::read(request, &ws)?;
-            // A tool that was stopped every time changed nothing, and that is worth a report too.
-            let stopped = || match &plan {
+            // Neither a refused edit nor the decision to allow it changes the working tree.
+            let guard_activity = || match &plan {
                 Ok(Plan::Repository(map)) => {
-                    with_map(map, &ws, &place, |view| change.has_blocked(view)).unwrap_or(false)
+                    with_map(map, &ws, &place, |view| change.has_guard_activity(view))
+                        .unwrap_or(false)
                 }
                 _ => false,
             };
-            if change.is_empty() && !change.has_test() && !stopped() {
+            if change.is_empty() && !change.has_test() && !guard_activity() {
                 if flags.json {
                     println!("{}", json!({"report": null}));
                 } else {

@@ -44,6 +44,10 @@ pub struct Selection {
     /// Files the person let in one by one after they were refused (`coevon blocked --allow`). Also in `files`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub added: BTreeSet<String>,
+    /// One receipt per override since this limit was chosen. Older limits only recorded `added`.
+    /// Persist these in the same atomic replacement as the permissions they explain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widened: Vec<crate::blocked::Approval>,
 }
 
 /// What a file says, whatever its line ends: Git may store them differently from the checkout.
@@ -139,14 +143,17 @@ impl Selection {
             commits: false,
             setup: BTreeMap::new(),
             added: BTreeSet::new(),
+            widened: Vec::new(),
         })
     }
 
     /// Lets one more file be edited, until the features are chosen again.
-    pub fn add(&mut self, view: &View, file: &str) -> Result<(), String> {
-        may_unlock(view, file)?;
-        self.files.insert(file.to_owned());
-        self.added.insert(file.to_owned());
+    pub fn add(&mut self, view: &View, approval: crate::blocked::Approval) -> Result<(), String> {
+        may_unlock(view, &approval.file)?;
+        if self.files.insert(approval.file.clone()) {
+            self.added.insert(approval.file.clone());
+            self.widened.push(approval);
+        }
         Ok(())
     }
 

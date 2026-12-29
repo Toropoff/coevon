@@ -1061,7 +1061,7 @@
         {
           "id": "J6",
           "title": "给 AI 工具配置项目指引和编辑范围",
-          "what": "init --agents 只给本项目接入短指令，按需启用精简 MCP。用户确认后，按选中的功能限制 Codex 补丁和 Claude Code 直接编辑，越界拒绝整次编辑。blocked 根据地图和核对过的代码关联列出拦截记录，用户可以逐个放行。--commits 在提交前再查一遍。--report 在工具收工时自动出验收单，只有拦截记录时也会提醒。",
+          "what": "init --agents 只给本项目接入短指令，按需启用精简 MCP。用户确认后，按选中的功能限制 Codex 补丁和 Claude Code 直接编辑，越界拒绝整次编辑。blocked 根据地图和核对过的代码关联列出拦截记录。逐个放行时，权限和放行记录一起保存在本机，改动页和验收单会显示关联、来源和可选理由。--commits 在提交前再查一遍。--report 在工具收工时自动出验收单，只有拦截或放行记录时也会提醒。",
           "code": [
             "crates/archmap-cli/src/setup/mod.rs",
             "crates/archmap-cli/src/setup/plan.rs",
@@ -1078,7 +1078,8 @@
             "crates/archmap-cli/src/blocked.rs",
             "win/Views/ChangesPage.Blocked.cs",
             "desktop/mac/Sources/Coevon/Pages/Blocked.swift",
-            "desktop/gnome/src/pages/blocked.rs"
+            "desktop/gnome/src/pages/blocked.rs",
+            "crates/archmap-cli/src/blocked/approval.rs"
           ],
           "anchors": [
             {
@@ -1160,6 +1161,11 @@
               "id": "a16",
               "kind": "file",
               "file": "desktop/gnome/src/pages/blocked.rs"
+            },
+            {
+              "id": "a17",
+              "kind": "file",
+              "file": "crates/archmap-cli/src/blocked/approval.rs"
             }
           ]
         }
