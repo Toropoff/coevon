@@ -9,7 +9,7 @@
 **You stay in control, engineers see everything, and AI works within limits.** Models stay swappable — Coevon is the shared map, scope guard, and evidence layer around them. It turns any codebase into a map you can read and click through, helps you say what may change, and reports in plain words what an AI tool did. The facts come from static analysis on your own computer, not from a model's guess. Works with **Claude Code, Codex, Cursor** and other tools on **Windows, macOS and Linux**.
 
 [![CI](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml/badge.svg)](https://github.com/rockpunkgod/coevon/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.4.0-2EA44F?style=flat-square)](https://github.com/rockpunkgod/coevon/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/Release-v1.4.1-2EA44F?style=flat-square)](https://github.com/rockpunkgod/coevon/releases/tag/v1.4.1)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](https://github.com/rockpunkgod/coevon#one-line-install-macos-linux-windows)
 [![Core](https://img.shields.io/badge/Core-Rust%20%2B%20WinUI%203%20%2B%20AppKit%20%2B%20GTK%204-DEA584?style=flat-square&logo=rust)](https://github.com/rockpunkgod/coevon)
 [![Protocol](https://img.shields.io/badge/MCP-Cursor%20%7C%20Claude%20Code%20%7C%20Codex-6E40C9?style=flat-square)](https://modelcontextprotocol.io)
@@ -25,7 +25,7 @@
 
 <p align="center"><a href="https://rockpunkgod.github.io/coevon/video/coevon-v1.3-en.mp4">▶ Watch the Coevon v1.3 film (96 s, sound on)</a></p>
 
-> **Try it in 60 seconds:** [One-line install (macOS / Linux / Windows)](#one-line-install-macos-linux-windows) · [Download v1.4.0](https://github.com/rockpunkgod/coevon/releases/tag/v1.4.0) · [Live Demo: Coevon](https://rockpunkgod.github.io/coevon/) · [Live Demo: Full Linux Kernel (96k files)](https://rockpunkgod.github.io/coevon/linux/) · [Live Demo: Linux `net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/)
+> **Try it in 60 seconds:** [One-line install (macOS / Linux / Windows)](#one-line-install-macos-linux-windows) · [Download v1.4.1](https://github.com/rockpunkgod/coevon/releases/tag/v1.4.1) · [Live Demo: Coevon](https://rockpunkgod.github.io/coevon/) · [Live Demo: Full Linux Kernel (96k files)](https://rockpunkgod.github.io/coevon/linux/) · [Live Demo: Linux `net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/)
 
 ---
 
@@ -343,7 +343,7 @@ Or choose another path for your setup:
 
 ### Option 1: Windows Desktop App (Zero Prerequisites — Recommended)
 
-[`Coevon-1.4.0-windows-x86_64.zip`](https://github.com/rockpunkgod/coevon/releases/download/v1.4.0/Coevon-1.4.0-windows-x86_64.zip) · [SHA-256](https://github.com/rockpunkgod/coevon/releases/download/v1.4.0/Coevon-1.4.0-windows-x86_64.zip.sha256) · [OFFLINE.md](packaging/windows/OFFLINE.md)
+[`Coevon-1.4.1-windows-x86_64.zip`](https://github.com/rockpunkgod/coevon/releases/download/v1.4.1/Coevon-1.4.1-windows-x86_64.zip) · [SHA-256](https://github.com/rockpunkgod/coevon/releases/download/v1.4.1/Coevon-1.4.1-windows-x86_64.zip.sha256) · [OFFLINE.md](packaging/windows/OFFLINE.md)
 
 ```powershell
 # 1. Install to an isolated folder (omit --root for the default directory)
@@ -464,7 +464,7 @@ We believe in reproducible engineering evidence over inflated claims:
 - [Contributing Guide (CONTRIBUTING.md)](CONTRIBUTING.md) · [中文贡献指南](CONTRIBUTING.zh-CN.md) · [Security Policy](SECURITY.md)
 - [Live Interactive HTML Demo (Coevon's Own Map)](https://rockpunkgod.github.io/coevon/)
 - [Map Schema & Agent Skill Guide (SKILL.md)](SKILL.md)
-- [What is new in v1.4.0](docs/releases/v1.4.0.md)
+- [What is new in v1.4.1](docs/releases/v1.4.1.md)
 - [v1.0 Rust Edition Architecture & Design Spec](docs/v3.1-rust-edition.md)
 - [Windows Parallel Install, Migration & Rollback Guide](migration/WINDOWS-MIGRATION.md)
 - [Schema 2 Code Anchors](docs/schema2-anchors.md) · [Fact Layer Spec](docs/fact-layer.md)

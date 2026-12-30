@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "coevon-gnome"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "async-channel",
  "coevon-view",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "coevon-view"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "chrono",
  "fluent-bundle",

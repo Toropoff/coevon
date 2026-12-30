@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/archmap-core", "crates/archmap-cli", "crates/archmap-runtime", "crates/archmap-infra", "crates/archmap-host", "crates/archmap-install"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.4.1"
 
 # The first map verifies a 270 MB reader. Keep that dependency fast
 # in local and CI builds without optimizing the application under test.
