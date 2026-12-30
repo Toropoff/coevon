@@ -394,7 +394,7 @@ pub fn inspect(
             }
         }
     }
-    let git = ws.repo.join(".git").exists();
+    let git = crate::git::enclosing_checkout(&ws.repo).is_some();
     let head = if git { isolated::head(ws).ok() } else { None };
     let mut history = if git {
         history::read(&ws.source, commits).unwrap_or_default()

@@ -44,7 +44,7 @@ pub struct Request {
     /// Your own test command, run in the project's folder, such as --test "npm test"
     #[arg(long, value_name = "COMMAND", value_parser = crate::test_command)]
     pub test: Option<String>,
-    /// End with an error on a failed test, an out-of-scope edit or a change with a stale saved limit
+    /// Fail for failed tests, out-of-scope edits, an unusable limit or incomplete audit records
     #[arg(long)]
     pub strict: bool,
     /// Report on just the changed files listed on standard input, as JSON: what one tool did.
@@ -100,7 +100,7 @@ impl Change {
             mut lines,
             mut mode_changes,
             mut split_index,
-        } = changes::working_since(&ws.repo, &base)?;
+        } = changes::working_since_in(&ws.repo, &base, &root)?;
         files.retain(|file, _| inside(file));
         if request.listed {
             let listed: BTreeSet<String> =
@@ -113,7 +113,7 @@ impl Change {
             if listed.iter().any(|f| missing(f)) {
                 let head = git::text(&ws.repo, &["rev-parse", "--verify", "HEAD^{commit}"])?;
                 if head != base {
-                    let mut open = changes::working_since(&ws.repo, &head)?;
+                    let mut open = changes::working_since_in(&ws.repo, &head, &root)?;
                     for (file, state) in open.files {
                         if listed.contains(&file) && inside(&file) && !files.contains_key(&file) {
                             if open.mode_changes.contains(&file) {
@@ -184,18 +184,6 @@ impl Change {
 
     pub fn has_guard_activity(&self, view: &View) -> bool {
         blocked::has_activity(view, self.since)
-    }
-
-    /// The edits the guard refused since the commit compared with, with the files as the map names them.
-    fn blocked(&self, view: &View, selection: Option<&Selection>) -> Option<Value> {
-        let mut blocked = blocked::found(view, selection?, self.since).ok()??;
-        let root = root_of(view.ws);
-        for key in ["connected", "other"] {
-            for row in blocked[key].as_array_mut().into_iter().flatten() {
-                row["file"] = in_map(&root, row["file"].as_str().unwrap_or_default()).into();
-            }
-        }
-        Some(blocked)
     }
 
     pub fn nothing(&self) -> String {
@@ -273,7 +261,12 @@ fn run(test: &str, ws: &Workspace) -> Result<Value, String> {
 }
 
 /// Whether the change stayed inside what was allowed.
-fn scope(change: &Change, view: &View, selection: &Result<Option<Selection>, String>) -> Value {
+fn scope(
+    change: &Change,
+    view: &View,
+    selection: &Result<Option<Selection>, String>,
+    prefix: &str,
+) -> Value {
     let judge = |inside: &dyn Fn(&str) -> bool| {
         let out: Vec<_> = change
             .files
@@ -281,9 +274,11 @@ fn scope(change: &Change, view: &View, selection: &Result<Option<Selection>, Str
             .filter(|f| !inside(f))
             .cloned()
             .collect();
-        let setup = out
-            .iter()
-            .any(|f| crate::setup::FILES.contains(&f.as_str()) && change.files[f] == "new");
+        let setup = out.iter().any(|f| {
+            f.strip_prefix(prefix)
+                .is_some_and(|name| crate::setup::FILES.contains(&name))
+                && change.files[f] == "new"
+        });
         json!({"state": if out.is_empty() { "in" } else { "out" }, "out": out, "setup": setup})
     };
     if !change.allowed.is_empty() {
@@ -300,7 +295,10 @@ fn scope(change: &Change, view: &View, selection: &Result<Option<Selection>, Str
     match selection {
         Ok(Some(selection)) => judge(&|file| {
             // An agent that rewrites its own rules is worth knowing about, so only what setup left is taken as known.
-            selection.covers(file, || {
+            let Some(local) = file.strip_prefix(prefix) else {
+                return false;
+            };
+            selection.covers(local, || {
                 let path = view.ws.repo.join(file);
                 if change.mode_changes.contains(file)
                     || change.split_index.contains(file)
@@ -328,6 +326,7 @@ pub fn write(
     index: Option<&Index>,
     below: &Below,
     requested: &Workspace,
+    project_ws: &Workspace,
 ) -> Result<Value, String> {
     let (doc, code) = (view.doc, view.ws);
     let root = root_of(code);
@@ -376,8 +375,14 @@ pub fn write(
         None => Vec::new(),
     };
     // The scope verdict, pending files and receipts must describe the same saved limit.
-    let selection = Selection::load(view);
-    let mut scope = scope(change, view, &selection);
+    let guard_view = View {
+        ws: project_ws,
+        ..*view
+    };
+    let prefix = crate::guard::project_prefix(&code.repo, &project_ws.repo)?;
+    let selection = Selection::load(&guard_view);
+    let mut scope = scope(change, view, &selection, &prefix);
+    let selection_warning = selection.as_ref().err();
     let selection = selection.as_ref().ok().and_then(Option::as_ref);
     if let Some(out) = scope["out"].as_array_mut() {
         for file in out {
@@ -388,8 +393,7 @@ pub fn write(
     let mut routes = routes(change, &touched, view)?;
     routes.sort_by_key(|r| (r.len(), r.clone()));
     routes.dedup();
-    let blocked = change.blocked(view, selection);
-    let approvals = blocked::approval::load(view, selection)?;
+    let audit = blocked::Snapshot::read(&guard_view, selection, change.since, false);
     // Attribute the changed lines, links and scope to the bytes that were
     // present before a command can reformat, restore or reorder the files.
     // The requested folder can differ from the root named by the map.
@@ -403,10 +407,11 @@ pub fn write(
     };
     let failed = test.as_ref().is_some_and(|t| t["passed"] != true);
     let verdict =
-        if failed || scope["state"] == "out" || (!change.is_empty() && scope["state"] == "stale") {
+        if audit.incomplete() || failed || scope["state"] == "out" || scope["state"] == "stale" {
             "stop"
         } else if !change.is_empty()
             && scope["state"] == "in"
+            && !audit.has_undated_grants()
             && test.is_some()
             && change.split_index.is_empty()
         {
@@ -419,11 +424,11 @@ pub fn write(
         "files": files.into_iter().take(FILES).collect::<Vec<_>>(),
         "affected": affected, "read": index.is_some(), "scope": scope, "test": test,
         "routes": routes.into_iter().take(12).collect::<Vec<_>>(),
-        "blocked": blocked,
     });
-    blocked::approval::include(&mut report, &approvals, change.since);
-    for row in report["widened"].as_array_mut().into_iter().flatten() {
-        row["file"] = in_map(&root, row["file"].as_str().unwrap_or_default()).into();
+    let local_root = root_of(project_ws);
+    audit.include(&mut report, |file| in_map(&local_root, file).to_owned());
+    if let Some(problem) = selection_warning {
+        report["auditWarning"] = problem.as_str().into();
     }
     if !change.split_index.is_empty() {
         report["splitIndex"] = json!(change
@@ -523,21 +528,26 @@ fn routes(
 
 /// The report in plain words: what the command line says and the page's button copies.
 pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
-    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    use crate::quick::clean;
+    // Keep machine-readable paths intact. Each input field occupies one
+    // line in the copyable summary, even when a Git name contains controls.
+    fn list(v: &Value) -> &[Value] {
+        v.as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+    let text = |v: &Value| clean(v.as_str().unwrap_or_default());
     let names = |v: &Value| {
         list(v)
             .iter()
             .filter_map(Value::as_str)
-            .map(|id| super::step_name(doc, id))
+            .map(|id| clean(&super::step_name(doc, id)))
             .collect::<Vec<_>>()
             .join(&say("list-sep", &[]))
     };
     let mut lines = vec![say(
         "report-title",
         &[
-            ("project", &project),
-            ("base", &report["base"].as_str().unwrap_or_default()),
+            ("project", &clean(project)),
+            ("base", &text(&report["base"])),
         ],
     )];
     lines.push(say(
@@ -560,6 +570,7 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
     };
     let mut rows: Vec<String> = list(&report["files"])
         .iter()
+        .take(SAID)
         .map(|f| {
             let state = say(&format!("viewer-report-file-{}", text(&f["state"])), &[]);
             let functions: Vec<_> = list(&f["functions"])
@@ -597,16 +608,20 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
         &format!("viewer-report-scope-{state}"),
         &[("count", count)],
     )];
-    scope.extend(out.iter().map(text));
     if report["scope"]["setup"] == true {
         scope.insert(1, say("viewer-report-scope-setup", &[]));
     }
-    section("viewer-report-scope", scope, 0);
+    if let Some(warning) = report["auditWarning"].as_str() {
+        scope.insert(1, warning.to_owned());
+    }
+    let total = scope.len() + out.len();
+    scope.extend(out.iter().take(SAID - scope.len()).map(text));
+    section("viewer-report-scope", scope, total);
     let split = list(&report["splitIndex"]);
     if !split.is_empty() {
         section(
             "viewer-report-split-index",
-            split.iter().map(text).collect(),
+            split.iter().take(SAID).map(text).collect(),
             split.len(),
         );
     }
@@ -621,8 +636,8 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
             .map(|row| {
                 format!(
                     "{}  · {}",
-                    crate::quick::clean(&text(&row["file"])),
-                    text(&row["detail"])
+                    text(&row["file"]),
+                    row["detail"].as_str().unwrap_or_default()
                 )
             })
             .collect();
@@ -633,8 +648,10 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
         );
     }
     section("viewer-report-test", vec![tested(&report["test"])], 0);
-    let affected: Vec<_> = list(&report["affected"])
+    let all_affected = list(&report["affected"]);
+    let affected: Vec<_> = all_affected
         .iter()
+        .take(SAID)
         .map(|f| {
             let step = names(&f["steps"]);
             let uses = say("viewer-report-uses", &[("name", &text(&f["uses"]))]);
@@ -658,7 +675,7 @@ pub fn told(report: &Value, project: &str, doc: &MapDocument) -> String {
             (true, true) => vec![say("viewer-report-affects-none", &[])],
             _ => affected,
         },
-        0,
+        all_affected.len(),
     );
     let mut tries: Vec<String> = list(&report["routes"]).iter().map(text).collect();
     if tries.is_empty() {
@@ -675,7 +692,7 @@ pub fn tested(test: &Value) -> String {
     if test.is_null() {
         return say("viewer-report-test-none", &[]);
     }
-    let command = test["command"].as_str().unwrap_or_default();
+    let command = crate::quick::clean(test["command"].as_str().unwrap_or_default());
     if test["passed"] == true {
         say(
             "viewer-report-test-ok",

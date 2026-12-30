@@ -1,7 +1,6 @@
 use super::{content, git, Worktree};
 use archmap_infra::i18n::say;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
 /// The accepted material can be fast-forwarded after the user commits it in an IDE.
 /// Tree identity covers modes and entries; raw hashes cover materialized bytes and filters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,7 +21,7 @@ impl AcceptedTree {
             files: content(&w.repo, &files)?,
         })
     }
-    pub(crate) fn matches_commit(&self, w: &Worktree) -> Result<bool, String> {
+    pub(crate) fn matches_commit(&self, w: &Worktree, tip: &str) -> Result<bool, String> {
         if !w.map.starts_with(&w.repo)
             && self.external_digest.as_ref() != Some(&git::digest_file(&w.map)?)
         {
@@ -30,13 +29,15 @@ impl AcceptedTree {
         }
         if !git::is_clean(&w.repo)?
             || git::text(&w.repo, &["symbolic-ref", "--short", "HEAD"])? != w.branch
-            || git::text(&w.repo, &["rev-parse", "HEAD^{tree}"])? != self.tree
+            || git::text(&w.repo, &["rev-parse", &format!("{tip}^{{tree}}")])? != self.tree
         {
             return Ok(false);
         }
-        let range = format!("{}..HEAD", w.base);
-        let base = git::text(&w.repo, &["merge-base", &w.base, "HEAD"])?;
-        if base != w.base || !git::text(&w.repo, &["rev-list", "--merges", &range])?.is_empty() {
+        let range = format!("{}..{tip}", w.base);
+        let base = git::text(&w.repo, &["merge-base", &w.base, tip])?;
+        if base != w.base
+            || !git::text(&w.repo, &["rev-list", "--merges", &range, "--"])?.is_empty()
+        {
             return Ok(false);
         }
         let files = w.changed_files()?;
@@ -49,17 +50,24 @@ impl AcceptedTree {
             &[
                 "log",
                 "--format=",
+                "--no-notes",
+                "--no-show-signature",
+                "--no-decorate",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--no-renames",
                 "--name-only",
                 "-z",
                 &range,
+                "--",
             ],
         )?;
-        let listed: BTreeSet<&Path> = files.iter().map(Path::new).collect();
         for item in paths.split(|b| *b == 0).filter(|i| !i.is_empty()) {
             let p = std::str::from_utf8(item)
                 .map_err(|_| say("integration-proof-file-path-isn-t", &[]))?;
-            if !listed.contains(Path::new(p)) {
+            // Compare Git's literal path spellings on every operating system.
+            if !files.contains(p) {
                 return Ok(false);
             }
         }

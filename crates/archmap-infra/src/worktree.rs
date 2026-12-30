@@ -18,17 +18,78 @@ pub fn clean(repo: &Path) -> Result<(), String> {
 }
 /// A disposable checkout starting at an exact host-selected commit.
 pub fn detached(repo: &Path, directory: &Path, start: &str) -> Result<(), String> {
-    git::run(
+    add_checkout(repo, directory, start, None, &[])
+}
+
+/// A revert preview must not run project hooks, including during checkout.
+pub fn detached_preview(repo: &Path, directory: &Path, start: &str) -> Result<(), String> {
+    add_checkout(
         repo,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            "--",
-            directory.to_str().ok_or("non UTF-8 worktree")?,
-            start,
-        ],
-    )?;
+        directory,
+        start,
+        None,
+        &["-c", "core.hooksPath=/dev/null"],
+    )
+}
+
+fn add_checkout(
+    repo: &Path,
+    directory: &Path,
+    start: &str,
+    branch: Option<&str>,
+    settings: &[&str],
+) -> Result<(), String> {
+    let path = directory.to_str().ok_or("non UTF-8 worktree")?;
+    // Git for Windows can reject the absolute GIT_DIR passed to the child
+    // checkout well before MAX_PATH, even with longpaths enabled. In long
+    // directories let Git discover .git from inside the registered worktree.
+    let separate = cfg!(windows) && path.len() >= 200;
+    #[cfg(windows)]
+    if separate {
+        use std::os::windows::ffi::OsStrExt;
+        // Git still has to discover the .git file before reading the index.
+        // Reject an unreadable root before creating a branch or registration.
+        if directory.join(".git").as_os_str().encode_wide().count()
+            >= windows_sys::Win32::Foundation::MAX_PATH as usize
+        {
+            return Err(say("worktree-git-path-too-long", &[]));
+        }
+    }
+    let mut args = settings.to_vec();
+    args.extend(["worktree", "add"]);
+    if separate {
+        args.push("--no-checkout");
+    }
+    if let Some(name) = branch {
+        args.extend(["-b", name]);
+    } else {
+        args.push("--detach");
+    }
+    args.extend(["--", path, start]);
+    git::run(repo, &args)?;
+    if separate {
+        // Never populate a parent checkout if the new directory vanished.
+        if !directory.join(".git").is_file()
+            || git::checkout_root(directory)? != directory
+            || git::text(directory, &["rev-parse", "--verify", "HEAD"])? != start
+        {
+            return Err("WORKSPACE_MISMATCH".into());
+        }
+        let mut checkout = settings.to_vec();
+        checkout.extend([
+            "checkout",
+            "--no-overwrite-ignore",
+            "--no-guess",
+            "--no-recurse-submodules",
+        ]);
+        if let Some(name) = branch {
+            checkout.push(name);
+        } else {
+            checkout.extend(["--detach", "HEAD"]);
+        }
+        checkout.push("--");
+        git::run(directory, &checkout)?;
+    }
     Ok(())
 }
 pub fn release_detached(repo: &Path, directory: &Path) -> Result<(), String> {
@@ -61,32 +122,17 @@ pub fn file_identity(path: &Path) -> std::io::Result<Option<[u64; 2]>> {
         Err(e) => return Err(e),
     };
     #[cfg(windows)]
-    let (volume, index) = {
-        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        if metadata.file_attributes() & 0x400 != 0 {
+    {
+        if crate::scope::is_link(&metadata) {
             return Ok(None);
         }
-        let file = fs::File::open(path)?;
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // The file owns a live handle and the API initializes the entire structure on success.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let info = unsafe { info.assume_init() };
-        (
-            u64::from(info.dwVolumeSerialNumber),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        )
-    };
+        crate::scope::handle_identity(&fs::File::open(path)?)
+    }
     #[cfg(unix)]
-    let (volume, index) = {
+    {
         use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    Ok((index != 0).then_some([volume, index]))
+        Ok((metadata.ino() != 0).then_some([metadata.dev(), metadata.ino()]))
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Worktree {
@@ -137,11 +183,11 @@ impl Worktree {
             .ok_or(say("mod-not-valid-task-folder", &[]))?;
         let work = folder.join("work");
         let branch = format!("archmap/{id}");
-        let work_arg = work.to_str().ok_or("non UTF-8 path")?;
-        git::run(
-            &repo,
-            &["worktree", "add", "-b", &branch, "--", work_arg, &base],
-        )?;
+        add_checkout(&repo, &work, &base, Some(&branch), &[]).inspect_err(|_| {
+            // Only remove the empty directory we just reserved. A populated or
+            // registered checkout, including changes by a hook, must survive.
+            let _ = fs::remove_dir(&folder);
+        })?;
         let task_map = match inside {
             Some(rel) => work.join(rel),
             None => {
@@ -243,13 +289,19 @@ impl Worktree {
     }
 
     pub fn snapshot(&self) -> Result<String, String> {
+        self.snapshot_with_head().map(|(snapshot, _)| snapshot)
+    }
+
+    /// A caller checking history must use the same tip as the reviewed bytes.
+    pub fn snapshot_with_head(&self) -> Result<(String, String), String> {
         use sha2::{Digest, Sha256};
         let id = Identity::capture(&self.repo)?;
         let map = git::digest_file(&self.map)?;
-        Ok(format!(
+        let snapshot = format!(
             "{:x}",
             Sha256::digest(format!("{}\0{}\0{}", id.head, id.fingerprint, map))
-        ))
+        );
+        Ok((snapshot, id.head))
     }
     fn scratch(&self) -> Result<tempfile::TempDir, String> {
         tempfile::tempdir_in(
@@ -456,6 +508,93 @@ mod tests {
         )
         .unwrap();
         (repo, map, store)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn deep_checkouts_populate_the_right_branch_and_preview_keeps_hooks_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let store = dunce::canonicalize(store).unwrap();
+        let pad = 220usize.saturating_sub(store.as_os_str().len());
+        let deep = store.join("s".repeat(pad));
+        fs::create_dir(&deep).unwrap();
+        let name = "nested/this-file-is-longer-than-the-Windows-path-limit-in-the-copy.txt";
+        fs::create_dir(repo.join("nested")).unwrap();
+        fs::write(repo.join(name), "present").unwrap();
+        git::run(&repo, &["config", "core.longpaths", "false"]).unwrap();
+        git::run(&repo, &["add", name]).unwrap();
+        git::run(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "nested",
+            ],
+        )
+        .unwrap();
+        let base = git::text(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let task = Worktree::create(&repo, &map, &deep).unwrap();
+        assert_eq!(
+            git::text(&task.repo, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            task.branch
+        );
+        assert_eq!(fs::read_to_string(task.repo.join(name)).unwrap(), "present");
+        clean(&task.repo).unwrap();
+        fs::write(task.repo.join(name), "task only").unwrap();
+        assert!(!git::is_clean(&task.repo).unwrap());
+        assert_eq!(fs::read_to_string(repo.join(name)).unwrap(), "present");
+        let copy = deep.join("trial");
+        detached(&repo, &copy, &base).unwrap();
+        assert!(git::text(&copy, &["symbolic-ref", "HEAD"]).is_err());
+        assert_eq!(git::text(&copy, &["rev-parse", "HEAD"]).unwrap(), base);
+        clean(&copy).unwrap();
+        release_detached(&repo, &copy).unwrap();
+        let hooks = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("post-checkout"), "#!/bin/sh\nexit 7\n").unwrap();
+        git::run(
+            &repo,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .unwrap();
+        detached_preview(&repo, &copy, &base).unwrap();
+        assert_eq!(fs::read_to_string(copy.join(name)).unwrap(), "present");
+        release_detached(&repo, &copy).unwrap();
+        assert_eq!(
+            git::text(&repo, &["config", "--local", "core.longpaths"]).unwrap(),
+            "false"
+        );
+        clean(&repo).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_git_marker_path_does_not_leave_a_branch_or_a_registration() {
+        use std::os::windows::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, map, store) = fixture(&temp);
+        let store = dunce::canonicalize(store).unwrap();
+        let pad = 241usize.saturating_sub(store.as_os_str().encode_wide().count());
+        let deep = store.join("s".repeat(pad));
+        fs::create_dir(&deep).unwrap();
+        let state = || {
+            (
+                git::run(&repo, &["for-each-ref", "refs/heads"]).unwrap(),
+                git::run(&repo, &["worktree", "list", "--porcelain"]).unwrap(),
+            )
+        };
+        let before = state();
+        assert_eq!(
+            Worktree::create(&repo, &map, &deep).unwrap_err(),
+            say("worktree-git-path-too-long", &[])
+        );
+        assert_eq!(state(), before);
+        assert!(fs::read_dir(deep).unwrap().next().is_none());
     }
 
     #[test]

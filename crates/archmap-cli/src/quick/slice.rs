@@ -84,7 +84,7 @@ impl View<'_> {
         }
         // A draft may omit tracked source. Ask about the literal name only,
         // without expanding a pattern or enumerating the whole repository.
-        self.ws.repo.join(".git").exists()
+        git::enclosing_checkout(&self.ws.repo).is_some()
             && git::run(
                 &self.ws.source,
                 &[

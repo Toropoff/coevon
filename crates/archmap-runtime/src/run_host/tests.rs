@@ -218,7 +218,51 @@ fn integration_preserves_an_ignored_file_created_after_confirmation() {
 }
 
 #[test]
-fn post_commit_cannot_insert_unreviewed_history_even_with_the_same_tree() {
+fn an_ide_commit_cannot_hide_an_intermediate_gitlink_with_diff_preferences() {
+    let (_tmp, h) = fixture_with_files(&[], |plan, _| {
+        plan.assignments
+            .get_mut("build")
+            .unwrap()
+            .required_tests
+            .clear();
+    });
+    git_cmd(&h.work.main, &["config", "user.name", "Fixture"]);
+    git_cmd(&h.work.main, &["config", "user.email", "fixture@localhost"]);
+    delivery(&h, "delivery.txt").unwrap();
+    h.review_with("build", &[], &AtomicBool::new(false), &mut |_, _, _| {
+        Ok(verdict())
+    })
+    .unwrap();
+    h.accept().unwrap();
+    let expected = h.work.tree_object().unwrap();
+    // Nothing is fetched or initialized. Two commits add and then remove an
+    // unreviewed Git tree entry before the IDE commits just the accepted file.
+    let repo = &h.work.repo;
+    let link = format!("160000,{},component", h.work.base);
+    git_cmd(repo, &["update-index", "--add", "--cacheinfo", &link]);
+    git_cmd(repo, &["commit", "-qm", "component"]);
+    git_cmd(repo, &["update-index", "--force-remove", "--", "component"]);
+    git_cmd(repo, &["commit", "-qm", "remove component"]);
+    git_cmd(repo, &["add", "delivery.txt"]);
+    git_cmd(repo, &["commit", "-qm", "reviewed"]);
+    assert_eq!(
+        git::text(repo, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+        expected
+    );
+    assert!(git::is_clean(repo).unwrap());
+    assert!(h.prepare_integration().is_err());
+    git_cmd(repo, &["config", "diff.ignoreSubmodules", "all"]);
+    assert!(
+        h.prepare_integration().is_err(),
+        "a display preference hid unreviewed history"
+    );
+    assert_eq!(
+        git::text(&h.work.main, &["rev-parse", "HEAD"]).unwrap(),
+        h.work.base
+    );
+}
+
+fn verify_post_commit_change(script: &str, commits: &str, renamed: bool) {
     let (tmp, h) = fixture_with_files(&["other.txt"], |plan, _| {
         plan.assignments
             .get_mut("build")
@@ -240,7 +284,7 @@ fn post_commit_cannot_insert_unreviewed_history_even_with_the_same_tree() {
     let hooks = tmp.path().join("fixture-hooks");
     fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("post-commit");
-    fs::write(&hook, b"#!/bin/sh\nset -e\nfor text in temporary original; do\n  printf %s \"$text\" >other.txt\n  git -c core.hooksPath=.unused-hooks commit -qam intermediate\ndone\n").unwrap();
+    fs::write(&hook, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -257,8 +301,14 @@ fn post_commit_cannot_insert_unreviewed_history_even_with_the_same_tree() {
             &["rev-list", "--count", &format!("{}..HEAD", h.work.base)]
         )
         .unwrap(),
-        "3"
+        commits
     );
+    if renamed {
+        assert_eq!(
+            git::text(&h.work.repo, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            "renamed-task"
+        );
+    }
     assert_eq!(
         git::text(&h.work.repo, &["rev-parse", "HEAD^{tree}"]).unwrap(),
         expected
@@ -275,6 +325,20 @@ fn post_commit_cannot_insert_unreviewed_history_even_with_the_same_tree() {
         h.work.base
     );
     assert!(h.prepare_integration().is_err());
+}
+
+#[test]
+fn post_commit_cannot_insert_unreviewed_history_even_with_the_same_tree() {
+    verify_post_commit_change(
+        "for text in temporary original; do\n  printf %s \"$text\" >other.txt\n  git -c core.hooksPath=.unused-hooks commit -qam intermediate\ndone",
+        "3",
+        false,
+    );
+}
+
+#[test]
+fn a_task_branch_renamed_during_commit_must_not_advance_the_target() {
+    verify_post_commit_change("git branch -m renamed-task", "1", true);
 }
 
 #[test]

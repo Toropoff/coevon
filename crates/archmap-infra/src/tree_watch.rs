@@ -13,6 +13,21 @@ pub struct TreeWatch {
 }
 
 impl TreeWatch {
+    /// A watched directory can disappear or its filesystem can stop sending
+    /// notifications. The caller must then use its usual polling fallback.
+    pub fn running(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// Calls `changed` each time something in `dir` or below it changes. None when the folder cannot be watched (it
     /// does not exist, or this system cannot): then the caller looks every few seconds instead.
     pub fn start(dir: &Path, changed: impl Fn() + Send + 'static) -> Option<Self> {
@@ -113,6 +128,9 @@ mod windows {
     }
 
     pub fn start(dir: &Path, changed: impl Fn() + Send + 'static) -> Option<TreeWatch> {
+        if !dir.is_dir() {
+            return None;
+        }
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated path; the handle is owned by `Folder`.
         let h = unsafe {
@@ -165,6 +183,7 @@ mod windows {
                 )
             };
             if started == 0 {
+                changed();
                 return;
             }
             let handles = [done.0, stop.0];
@@ -178,10 +197,14 @@ mod windows {
                     CancelIoEx(folder.0, &overlapped);
                     GetOverlappedResult(folder.0, &overlapped, &mut moved, 1);
                 }
+                if woke != WAIT_OBJECT_0 + 1 {
+                    changed();
+                }
                 return;
             }
             // SAFETY: the read signalled completion.
             if unsafe { GetOverlappedResult(folder.0, &overlapped, &mut moved, 0) } == 0 {
+                changed();
                 return;
             }
             // A full buffer (moved == 0) also means "something changed".
@@ -223,5 +246,6 @@ mod tests {
             "dropping stops at once"
         );
         assert!(TreeWatch::start(&temp.path().join("missing"), || {}).is_none());
+        assert!(TreeWatch::start(&temp.path().join("src/deep/a.py"), || {}).is_none());
     }
 }

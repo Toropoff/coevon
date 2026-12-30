@@ -43,6 +43,10 @@ pub fn scopes(s: &Session) -> Vec<(&'static str, Value)> {
         ("creating", s.creating.view.clone()),
         ("mapUpdate", s.updates.view()),
         ("workspace", s.workspace.clone()),
+        (
+            "guardReview",
+            json!(s.watcher.as_ref().map_or(0, |w| w.review_version())),
+        ),
         ("extensions", s.extensions.view()),
         ("systemMap", s.repos.system_view.clone()),
         ("assembly", s.orders.view.clone()),

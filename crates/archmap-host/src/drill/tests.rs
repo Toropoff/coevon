@@ -385,6 +385,17 @@ fn changes_in_files_named_in_any_language_are_found() {
     let found = found.changes;
     assert_eq!(found["src/订单.py"], [(2, 2, "work")]);
     assert_eq!(found["src/新的 文件.py"], [(1, u64::MAX, "work")]);
+    // The same map can be opened with the package as its project directory.
+    // Only its files belong to the page, and the map names them from that directory.
+    std::fs::write(repo.join("outside.py"), "outside = True\n").unwrap();
+    let package = scan(&Places {
+        repo: repo.join("src"),
+        tasks: Vec::new(),
+    });
+    assert!(package.checkout_problem.is_none(), "{package:?}");
+    assert_eq!(package.changes.len(), 2, "{package:?}");
+    assert_eq!(package.changes["订单.py"], [(2, 2, "work")]);
+    assert_eq!(package.changes["新的 文件.py"], [(1, u64::MAX, "work")]);
     // A task can disappear between polling the task list and reading its
     // files. Neither that nor a bad task base should hide the checkout.
     let mixed = scan(&Places {

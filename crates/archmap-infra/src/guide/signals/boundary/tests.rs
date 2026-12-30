@@ -153,6 +153,52 @@ fn fixture() -> (tempfile::TempDir, Workspace) {
 }
 
 #[test]
+fn isolated_package_uses_the_selected_code_when_root_files_have_the_same_names() {
+    let (_temp, root) = fixture();
+    let previous = isolated::head(&root).unwrap();
+    let dir = root.repo.join("packages/cart");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("m.py"), "def save(n): return n + 7\n").unwrap();
+    git::run(&root.repo, &["add", "packages"]).unwrap();
+    git::run(
+        &root.repo,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "selected package",
+        ],
+    )
+    .unwrap();
+    let ws = Workspace {
+        repo: dir.clone(),
+        source: dir,
+    };
+    let before = git::text(&root.repo, &["worktree", "list", "--porcelain"]).unwrap();
+    let current = isolated::head(&ws).unwrap();
+    let code = isolated::checkout(&ws, &current, |package| {
+        isolated::validate_files(&ws, package, std::iter::once("m.py"), Some(false))?;
+        fs::read_to_string(package.join("m.py")).map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(
+        code.lines().collect::<Vec<_>>(),
+        ["def save(n): return n + 7"]
+    );
+    let missing = isolated::checkout(&ws, &previous, |_| Ok(()));
+    assert!(missing.is_err(), "the package did not exist in this commit");
+    assert_eq!(
+        git::text(&root.repo, &["worktree", "list", "--porcelain"]).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn existing_test_oracles_ignore_comments_and_contradictions() {
     let (_d, ws) = fixture();
     let t = target("m.py", "save", 1);

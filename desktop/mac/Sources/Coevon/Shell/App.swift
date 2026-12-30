@@ -435,6 +435,7 @@ struct Picked {
         case "tasks": nameTasks(host.tasks)
         case "extensions": if !shows(view) { turn(to: "changes") }
         case "drill": pages.graph.drill.changed()
+        case "guardReview": pages.changes.opened()
         case "activity": ActivityPanel.refresh()
         case "taskInfo": TaskInfo.show()
         case "chat": pages.chat.changed()

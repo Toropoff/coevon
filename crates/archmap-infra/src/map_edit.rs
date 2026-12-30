@@ -19,6 +19,53 @@ pub enum Edit {
     Decision,
 }
 
+/// A folder selection authorizes creating the default map in that folder.
+/// Check before initializing Git or creating any intermediate directories.
+pub fn new_project_map(folder: &Path) -> Result<PathBuf, String> {
+    let folder = dunce::canonicalize(folder).map_err(|e| e.to_string())?;
+    let docs = folder.join("docs");
+    match fs::symlink_metadata(&docs) {
+        Ok(m) if !m.is_dir() || crate::scope::is_link(&m) => {
+            return Err(say("map-project-docs-unsafe", &[]));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    let map = docs.join("arch-map.json");
+    match fs::symlink_metadata(&map) {
+        Ok(_) => Err(say("asm-folder-already-has-map", &[])),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(map),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Publish only at the exact destination the caller resolved and checked.
+pub fn create_at(path: &Path, data: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| say("asm-map-has-be-in", &[]))?;
+    let verify = || {
+        if crate::activity::resolved(dir)? != dir {
+            return Err(say("map-project-docs-unsafe", &[]));
+        }
+        Ok(())
+    };
+    verify()?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    verify()?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    file.write_all(data)
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    verify()?;
+    file.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == io::ErrorKind::AlreadyExists {
+            say("asm-folder-already-has-map", &[])
+        } else {
+            e.to_string()
+        }
+    })?;
+    Ok(())
+}
+
 fn normalized(path: &Path) -> Result<String, String> {
     let p = dunce::canonicalize(path).map_err(|e| e.to_string())?;
     let name = p
@@ -337,28 +384,89 @@ pub fn replace_checked(
     persist_checked(temp, path, || unchanged().map_err(io::Error::other)).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
+fn sharing_violation(path: &Path) -> Option<io::Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+    // Replacing a name needs delete sharing. This opens and closes a handle
+    // without deleting anything or following the target of a link. Treat only
+    // sharing violations as proof that an immediate retry would be wasted.
+    fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .err()
+        .filter(|e| matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
 /// Revalidate the input immediately before each replacement. Keep typed
 /// errors, in particular a preference conflict, intact for the caller.
 pub fn persist_checked(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    unchanged: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    persist_with_retry(temp, path, unchanged, thread::sleep)
+}
+
+fn persist_with_retry(
     mut temp: tempfile::NamedTempFile,
     path: &Path,
     mut unchanged: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(Duration),
 ) -> io::Result<()> {
     let mut delays = [5, 10, 20, 40, 80, 120, 200].into_iter();
+    let mut retry = |error: io::Error| {
+        // A mapped file can also be held briefly by a concurrent Git diff.
+        let busy = cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 1224));
+        let Some(ms) = delays.next().filter(|_| busy) else {
+            return Err(error);
+        };
+        wait(Duration::from_millis(ms));
+        Ok(())
+    };
     loop {
+        // A final validation can hash a whole batch under a writer lock.
+        // Wait out known sharing conflicts before every attempt, including
+        // the first one. Never use the sharing probe as a validation.
+        #[cfg(windows)]
+        if let Some(error) = sharing_violation(path) {
+            retry(error)?;
+            continue;
+        }
         unchanged()?;
         let Err(failure) = temp.persist(path) else {
             return Ok(());
         };
-        // A mapped file can also be held briefly by a concurrent Git diff.
-        let busy =
-            cfg!(windows) && matches!(failure.error.raw_os_error(), Some(5 | 32 | 33 | 1224));
-        let Some(ms) = delays.next().filter(|_| busy) else {
-            return Err(failure.error);
-        };
+        retry(failure.error)?;
         temp = failure.file;
-        thread::sleep(Duration::from_millis(ms));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_persistent_sharing_violation_does_not_repeat_every_expensive_validation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("selection.json");
+    fs::write(&path, "original").unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&path)
+        .unwrap();
+    assert!(sharing_violation(&path).is_some());
+    let pending = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    let mut validations = 0;
+    let result = replace_checked(pending, &path, || {
+        validations += 1;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(validations, 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    drop(held);
+    assert!(sharing_violation(&path).is_none());
 }
 
 #[cfg(all(test, windows))]
@@ -371,27 +479,35 @@ fn busy_replacement_rechecks_the_original_before_retrying() {
         fs::write(&path, "original").unwrap();
         let mut pending = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
         pending.write_all(b"updated").unwrap();
-        let mut reader = Some(
-            fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 2)
-                .open(&path)
-                .unwrap(),
-        );
+        let reader = std::cell::Cell::new(None);
         let mut attempts = 0;
-        let result = replace_checked(pending, &path, || {
-            attempts += 1;
-            if attempts == 2 {
+        let result = persist_with_retry(
+            pending,
+            &path,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    // Another process opens the file after our initial probe.
+                    reader.set(Some(
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(3)
+                            .open(&path)
+                            .unwrap(),
+                    ));
+                }
+                if fs::read_to_string(&path).unwrap() != "original" {
+                    return Err(io::Error::other("changed"));
+                }
+                Ok(())
+            },
+            |_| {
                 drop(reader.take());
                 if concurrent_edit {
                     fs::write(&path, "theirs").unwrap();
                 }
-            }
-            if fs::read_to_string(&path).unwrap() != "original" {
-                return Err("changed".into());
-            }
-            Ok(())
-        });
+            },
+        );
         assert!(attempts >= 2);
         assert_eq!(result.is_ok(), !concurrent_edit);
         assert_eq!(

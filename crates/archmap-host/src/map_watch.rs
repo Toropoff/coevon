@@ -4,13 +4,18 @@ use archmap_infra::i18n::say;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 pub struct Watcher {
     updates: mpsc::Receiver<(String, Result<Project, String>)>,
     proposal: mpsc::Receiver<()>,
+    review: Arc<AtomicU64>,
     _shutdown: mpsc::Sender<()>,
 }
 
@@ -21,6 +26,27 @@ const VERIFY_INTERVAL: Duration = Duration::from_secs(12);
 struct Stamp {
     time: SystemTime,
     size: u64,
+}
+
+/// Only inspect metadata in the background. The host never reads the account
+/// label or the reason, and clients fetch a fresh review only when needed.
+fn review_stamps(files: &[Option<PathBuf>]) -> Vec<Option<Stamp>> {
+    let mut stamps = Vec::new();
+    for file in files {
+        let meta = file
+            .as_ref()
+            .and_then(|path| fs::symlink_metadata(path).ok());
+        if stamps.is_empty() && meta.is_none() {
+            break;
+        }
+        stamps.push(meta.and_then(|m| {
+            Some(Stamp {
+                time: m.modified().ok()?,
+                size: m.len(),
+            })
+        }));
+    }
+    stamps
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
@@ -44,6 +70,10 @@ fn changed(
 }
 
 impl Watcher {
+    pub fn review_version(&self) -> u64 {
+        self.review.load(Ordering::Acquire)
+    }
+
     pub fn proposal_changed(&self) -> bool {
         self.proposal.try_recv().is_ok()
     }
@@ -61,11 +91,29 @@ impl Watcher {
         let mut previous_update = stamp(&proposal);
         let (notify, pending) = mpsc::sync_channel(1);
         let _ = notify.try_send(());
+        let ws = p.binding();
+        let review = Arc::new(AtomicU64::new(0));
+        let revision = review.clone();
         std::thread::spawn(move || {
+            use archmap_infra::guide::index::{REVIEW_FILES, local_file};
+            let resolve = || REVIEW_FILES.map(|name| local_file(&ws, &path, None, name).ok());
+            let mut files = resolve();
+            let mut previous_review = Vec::new();
             let mut previous_stamp = None;
             let mut last_hash = Instant::now();
             let mut last_error = None;
             while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(POLL_INTERVAL) {
+                // A temporarily inaccessible or redirected file at startup
+                // must not prevent the watcher noticing a later repair.
+                if files.iter().any(Option::is_none) {
+                    files = resolve();
+                }
+                let current_review = review_stamps(&files);
+                if current_review != previous_review {
+                    previous_review = current_review;
+                    revision.fetch_add(1, Ordering::Release);
+                    wake.now();
+                }
                 let update = stamp(&proposal);
                 // A proposal can change without a new size or timestamp,
                 // just like the map. Recheck even in an otherwise idle host.
@@ -111,6 +159,7 @@ impl Watcher {
         Self {
             updates: rx,
             proposal: pending,
+            review,
             _shutdown: stop_tx,
         }
     }

@@ -3,7 +3,7 @@ use super::{
     plan::{self, Plan},
     Client, View,
 };
-use archmap_infra::{git, i18n::say};
+use archmap_infra::{activity, git, i18n::say};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -255,16 +255,36 @@ pub(super) fn hooks(
 
 const OURS: &str = "# Managed by Coevon (coevon init --agents --commits)";
 
+fn commit_script(exe: &Path, view: &View) -> Result<String, String> {
+    let program = quote(exe)?;
+    let line = command(exe, view, "commit-check")?;
+    Ok(format!(
+        "#!/bin/sh\n{OURS}\n# If Coevon was removed, commits go through.\n[ -x {program} ] || exit 0\nexec {line}\n"
+    ))
+}
+
+/// An upgrade can change the executable's path. Reconstruct the previous script
+/// only from a saved guard command for this exact map, checkout and state folder.
+fn previous_script(guard: &str, view: &View) -> Option<String> {
+    let (program, _) = guard.strip_prefix('"')?.split_once('"')?;
+    let exe = Path::new(program);
+    if command(exe, view, "guard").ok()? != guard {
+        return None;
+    }
+    commit_script(exe, view).ok()
+}
+
 /// The project's own `pre-commit` hook. One that is already there is never touched: its owner is told what to add.
 pub(super) fn commit_hook(
     plan: &mut Plan,
     exe: &Path,
     view: &View,
+    previous: Option<&str>,
     install: bool,
 ) -> Result<(), String> {
-    let repo = &view.ws.repo;
+    let repo = git::checkout_root(&view.ws.repo)?;
     let at = |args: &[&str]| -> Result<PathBuf, String> {
-        let path = repo.join(git::text(repo, args)?);
+        let path = repo.join(git::text(&repo, args)?);
         std::path::absolute(path).map_err(|e| e.to_string())
     };
     let Ok(shared) = at(&["rev-parse", "--git-common-dir"]) else {
@@ -276,11 +296,10 @@ pub(super) fn commit_hook(
     };
     let shared = dunce::canonicalize(shared).map_err(|e| e.to_string())?;
     let hook = at(&["rev-parse", "--git-path", "hooks/pre-commit"])?;
-    // The folder may not be there yet; Git's own folder is, whatever name led to it.
-    let hook = match (hook.parent().map(dunce::canonicalize), hook.file_name()) {
-        (Some(Ok(dir)), Some(name)) => dir.join(name),
-        _ => shared.join("hooks/pre-commit"),
-    };
+    // A nonexistent custom hooksPath is still Git's chosen location. Never report
+    // success after silently writing to the unused default directory.
+    let parent = hook.parent().ok_or_else(plan::conflict)?;
+    let hook = activity::resolved(parent)?.join("pre-commit");
     let line = command(exe, view, "commit-check")?;
     let taken = || {
         say(
@@ -289,20 +308,27 @@ pub(super) fn commit_hook(
         )
     };
     // Hooks kept elsewhere belong to a tool such as Husky, or to every project of this person.
-    if !hook.starts_with(&shared) {
+    if hook != shared.join("hooks/pre-commit") {
         return if install { Err(taken()) } else { Ok(()) };
     }
-    let program = quote(exe)?;
-    let script = format!(
-        "#!/bin/sh\n{OURS}\n# If Coevon was removed, commits go through.\n[ -x {program} ] || exit 0\nexec {line}\n"
-    );
+    let script = commit_script(exe, view)?;
+    let previous = previous.and_then(|guard| previous_script(guard, view));
     plan.script(hook.clone(), |old| match old {
-        Some(text) if !text.contains(OURS) => {
+        // Linked worktrees share this file. A marker alone does not confer ownership.
+        Some(text) if text != script && Some(text) != previous.as_deref() => {
             if install {
-                Err(taken())
+                if text.contains(OURS) {
+                    Err(say("guide-commit-in-use", &[("path", &hook.display())]))
+                } else {
+                    Err(taken())
+                }
             } else {
                 Ok(Some(text.to_owned()))
             }
+        }
+        #[cfg(unix)]
+        Some(_) if install && !std::fs::metadata(&hook).is_ok_and(|m| git::executable(&m)) => {
+            Err(taken())
         }
         _ => Ok(install.then(|| script.clone())),
     })

@@ -12,7 +12,10 @@ pub fn command() -> Command {
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // A checkout can fit while a tracked file under it exceeds MAX_PATH.
+        // Apply this only to the Git process; never change a user's Git settings.
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["-c", "core.longpaths=true"]);
     }
     cmd
 }
@@ -103,11 +106,17 @@ pub fn fast_forward(repo: &Path, tip: &str) -> Result<(), String> {
 pub fn checkout_root(dir: &Path) -> Result<PathBuf, String> {
     match text(dir, &["rev-parse", "--show-toplevel"]) {
         Ok(path) => dunce::canonicalize(path).map_err(|e| format!("WORKSPACE_MISMATCH: {e}")),
-        Err(_) if dir.ancestors().any(|d| d.join(".git").exists()) => {
+        Err(_) if enclosing_checkout(dir).is_some() => {
             Err("WORKSPACE_MISMATCH: Git checkout cannot be inspected".into())
         }
         Err(_) => Ok(dir.to_owned()),
     }
+}
+
+/// A cheap hint for opt-in discovery and storage boundaries, including packages
+/// in linked worktrees (where .git is a file). Git remains authoritative for operations.
+pub fn enclosing_checkout(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
 }
 pub fn digest_file(path: &Path) -> Result<String, String> {
     digest_file_until(path, || false)

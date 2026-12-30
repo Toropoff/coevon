@@ -1380,6 +1380,11 @@ fn make_window_fixture() {
     assert_eq!(shown.files, vec!["src/order.py"]);
     assert!(shown.original_checkout_changed);
     p.cancel_merge(&waiting).unwrap();
+    drop(p);
+    let p = Project::open(&repo, &settings).unwrap();
+    assert_eq!(p.phase(&waiting).unwrap(), Phase::AwaitingConfirmation);
+    assert_eq!(p.prepare_merge(&waiting).unwrap().tip, shown.tip);
+    p.cancel_merge(&waiting).unwrap();
     let failed = p
         .drive(
             "No client",

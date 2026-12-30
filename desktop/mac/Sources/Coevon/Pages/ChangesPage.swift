@@ -12,6 +12,12 @@ import CoevonCore
     private var blocked: (map: String, found: Blocked.Found)?
     private var asked = ""
     private var request = 0
+    private var reasons: [String: String] = [:]
+
+    func reason(for key: String) -> String { reasons[key] ?? "" }
+    func rememberReason(_ note: String, for key: String) {
+        if reasons[key] != nil { reasons[key] = note }
+    }
 
     init() { root = col(0, head.root, Kit.pageBody(rows.root, 960).growDown()) }
 
@@ -29,20 +35,37 @@ import CoevonCore
         request += 1
         let sent = request
         go { [self] in
-            let found = try? await Blocked.read(d)
+            var found: Blocked.Found?
+            do { found = try await Blocked.read(d) }
+            catch {
+                var errorReview = Blocked.Found()
+                errorReview.auditWarning = tr("blocked-read-failed")
+                found = errorReview
+            }
             if sent == request { set(blocked: found, on: d) }
         }
     }
     func set(blocked found: Blocked.Found?, on d: MapData) {
-        guard app.data?.path == d.path, app.data?.repo == d.repo else { return }
+        guard Blocked.current(d) else { return }
         request += 1
-        let key = version(d.path, d.repo)
+        let key = version(d.path, d.repo, d.doc.revision)
         if blocked?.found == found, found == nil || blocked?.map == key { return }
+        var next: [String: String] = [:]
+        for file in found?.blocked?.connected ?? [] where file.canAllow {
+            if let draft = file.draftKey {
+                next[draft] = blocked?.map == key ? reason(for: draft) : ""
+            }
+        }
+        reasons = next
         blocked = found.map { (key, $0) }
         refresh()
     }
     func refresh() {
         guard let d = app.data else {
+            request += 1
+            asked = ""
+            blocked = nil
+            reasons.removeAll()
             head.clear()
             return rows.clear()
         }
@@ -58,7 +81,7 @@ import CoevonCore
 
         // First: a file let in now is there for the tool's next edit.
         var cards: [Item] = []
-        if let b = blocked, b.map == version(d.path, d.repo) {
+        if let b = blocked, b.map == version(d.path, d.repo, d.doc.revision) {
             cards.append(Item("blocked", version(b.map, b.found)) { Blocked.card(d, b.found) })
         }
         func nothing(_ icon: String, _ words: String, _ more: String) {

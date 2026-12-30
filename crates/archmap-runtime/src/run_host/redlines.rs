@@ -80,13 +80,13 @@ impl TaskHost {
                 rows,
             });
         }
-        let snapshot = self.work.snapshot()?;
+        let (snapshot, tip) = self.work.snapshot_with_head()?;
         let accepted_commit = s.state.receipt().is_some_and(|receipt| {
             receipt.snapshot != snapshot
                 && receipt
                     .accepted_tree
                     .as_ref()
-                    .is_some_and(|proof| proof.matches_commit(&self.work).unwrap_or(false))
+                    .is_some_and(|proof| proof.matches_commit(&self.work, &tip).unwrap_or(false))
         });
         let workspace = if accepted_commit {
             self.check_map()

@@ -24,6 +24,16 @@ const MAX_CHECKS: usize = 64;
 pub const PAGE_ROWS: usize = MAX_CHECKS / 2;
 const INDEX_FILE: &str = "hints-v3.sqlite";
 
+/// A change to any of these local files can change what the Changes page shows.
+/// The selection comes first so an unconfigured project needs only one stat.
+pub const REVIEW_FILES: [&str; 5] = [
+    "selection.json",
+    "blocked.jsonl",
+    "widened.jsonl",
+    "widened.index",
+    INDEX_FILE,
+];
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -43,6 +53,7 @@ pub fn local_file(
             | "selection.lock"
             | "blocked.jsonl"
             | "widened.jsonl"
+            | "widened.index"
             | "finish.json"
             | "finish.lock"
             | "finish-state.json"
@@ -51,7 +62,10 @@ pub fn local_file(
     }
     let key = map_edit::revision(map, ws.repo.to_str().ok_or("UTF-8 repo")?.as_bytes())?;
     let file = activity::root(root)?.join("quick").join(key).join(name);
-    if activity::inside(&activity::resolved(&file)?, &ws.repo)
+    // A selected project can itself be a package in a larger checkout. Putting
+    // account labels or reasons in a sibling folder would expose them to Git.
+    let checkout = git::enclosing_checkout(&ws.repo).unwrap_or(&ws.repo);
+    if activity::inside(&activity::resolved(&file)?, checkout)
         || fs::symlink_metadata(&file).is_ok_and(|m| scope::is_link(&m))
     {
         return Err("本地索引和授权文件必须保存在项目外".into());
@@ -96,7 +110,7 @@ fn files(doc: &MapDocument, ws: &Workspace, stats: &mut Stats) -> Result<Vec<Str
         .filter(|f| supported(f))
         .map(str::to_owned)
         .collect();
-    if ws.repo.join(".git").exists() {
+    if git::enclosing_checkout(&ws.repo).is_some() {
         let tracked = git::run(&ws.source, &["ls-files", "-z", "--cached"])?;
         more.extend(
             tracked

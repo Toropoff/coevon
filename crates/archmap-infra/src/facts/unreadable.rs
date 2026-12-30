@@ -130,7 +130,7 @@ fn remember(file: &File) {
 }
 
 /// A private copy of the folder without some files, laid out as the folder is, so the reader's paths stay the same.
-/// Files are linked where the disk allows it, otherwise copied.
+/// A retained fallback index must never change the source file's link count.
 pub(super) fn copy_without(
     repo: &Path,
     files: &[File],
@@ -150,9 +150,7 @@ fn place(target: &Path, file: &File) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
     }
-    if fs::hard_link(&file.path, &to).is_err() {
-        fs::copy(&file.path, &to).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
-    }
+    fs::copy(&file.path, &to).map_err(|e| format!("ENGINE_ERROR: {e}"))?;
     Ok(())
 }
 
@@ -246,11 +244,9 @@ fn crashes(
     let dir = private_cache(repo)?;
     let source = dir.path().join("source");
     if let [file] = files {
-        // Freeze the single-file probe. A live file may have changed since listing, even through a hard link.
-        let copy = source.join(&file.relative);
-        fs::create_dir_all(copy.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::copy(&file.path, &copy).map_err(|e| e.to_string())?;
-        if crate::git::digest_file(&copy)? != file.hash {
+        // A live file may have changed since listing.
+        place(&source, file)?;
+        if crate::git::digest_file(&source.join(&file.relative))? != file.hash {
             return Err("SOURCE_CHANGED: file changed before crash confirmation".into());
         }
     } else {
@@ -281,6 +277,26 @@ fn crashes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_reader_copy_does_not_disable_guarded_edits_or_follow_later_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let path = root.join("source.py");
+        fs::write(&path, "first").unwrap();
+        let file = File {
+            relative: "source.py".into(),
+            hash: crate::git::digest_file(&path).unwrap(),
+            path: path.clone(),
+        };
+        let private = copy_without(&root, &[file], &[]).unwrap();
+        crate::scope::open_plain(&root, "source.py").unwrap();
+        fs::write(path, "second").unwrap();
+        assert_eq!(
+            fs::read_to_string(private.path().join("source/source.py")).unwrap(),
+            "first"
+        );
+    }
 
     #[test]
     fn only_code_files_take_part_and_a_known_file_is_left_out_while_it_is_unchanged() {

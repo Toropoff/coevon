@@ -2,7 +2,11 @@
 //! when they have answered; it writes the change report and shows its summary to the person. It never blocks the tool,
 //! and says nothing when nothing changed since the last time.
 use super::{blocked, guard, quick::View};
-use archmap_infra::{changes::working_digests as changed, git, guide, i18n::say};
+use archmap_infra::{
+    changes::{current_digests_in, working_digests_in},
+    git, guide,
+    i18n::say,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -90,17 +94,28 @@ struct Seen {
 }
 
 impl Seen {
+    // A large checkout can have tens of thousands of pending files. This state
+    // must be readable on the next Stop, including the files produced by a test.
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
     fn location(view: &View) -> Result<PathBuf, String> {
         guide::index::local_file(view.ws, view.path, view.activity_root, "finish-state.json")
     }
 
-    fn load(view: &View) -> Option<Self> {
-        let text = crate::setup::read_managed(&Self::location(view).ok()?).ok()??;
-        serde_json::from_str(&text).ok()
+    fn load(view: &View) -> Result<Option<Self>, String> {
+        let invalid = || say("finish-state-unreadable", &[]);
+        let bytes = crate::setup::read_up_to(&Self::location(view)?, Self::MAX_BYTES)
+            .map_err(|_| invalid())?;
+        bytes
+            .map(|b| serde_json::from_slice(&b).map_err(|_| invalid()))
+            .transpose()
     }
 
     fn save(&self, view: &View) -> Result<(), String> {
         let text = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        if text.len() as u64 > Self::MAX_BYTES {
+            return Err(say("finish-state-unreadable", &[]));
+        }
         crate::oneshot::write_atomically(&Self::location(view)?, &text)
     }
 }
@@ -113,9 +128,11 @@ pub fn begin(
     replacement: Option<&Watch>,
     written: &[&Path],
 ) -> Result<(), String> {
-    let repo = &view.ws.repo;
+    let checkout = git::checkout_root(&view.ws.repo)?;
+    let repo = checkout.as_path();
+    let prefix = guard::project_prefix(repo, &view.ws.source)?;
     if let Some((previous, mut seen)) =
-        previous.and_then(|w| Seen::load(view).map(|seen| (w, seen)))
+        previous.and_then(|w| Seen::load(view).ok().flatten().map(|seen| (w, seen)))
     {
         // Only the command that produced these versions could trigger itself.
         // A replacement test still needs to check the pending edits.
@@ -132,7 +149,7 @@ pub fn begin(
         if local.is_empty() {
             return if reset { seen.save(view) } else { Ok(()) };
         }
-        let open = changed(repo, &head(repo)?)?;
+        let (_, open) = current_digests_in(repo, &prefix)?;
         for path in local {
             seen.during_test.remove(&path);
             if let Some(digest) = open.get(&path) {
@@ -143,8 +160,7 @@ pub fn begin(
         }
         return seen.save(view);
     }
-    let base = head(&view.ws.repo)?;
-    let files = changed(&view.ws.repo, &base)?;
+    let (base, files) = current_digests_in(repo, &prefix)?;
     Seen {
         base,
         files,
@@ -230,7 +246,7 @@ fn committed_here(repo: &Path, base: &str) -> Option<BTreeSet<String>> {
 fn stopped(input: impl Read, repo: &Path) -> bool {
     const MAX: u64 = 8 * 1024 * 1024;
     let mut bytes = vec![];
-    if input.take(MAX).read_to_end(&mut bytes).is_err() {
+    if input.take(MAX + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX {
         return false;
     }
     let Ok(event) = serde_json::from_slice::<Value>(&bytes) else {
@@ -250,21 +266,36 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
     if std::env::var_os("ARCHMAP_TASK_REPO").is_some() || !stopped(std::io::stdin().lock(), repo) {
         return Ok(None);
     }
-    let path = location(view)?;
     let read_watch = || -> Result<Option<Watch>, String> {
-        Ok(crate::setup::read_managed(&path)?.and_then(|text| serde_json::from_str(&text).ok()))
+        crate::setup::read_managed(&location(view)?)?
+            .map(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+            .transpose()
     };
-    let Some(watch) = read_watch()? else {
-        return Ok(None);
+    // Missing means disconnected. An invalid configuration must not execute
+    // a command, acknowledge the pending work, or expose its raw contents.
+    let unreadable = || Ok(Some(say("finish-config-unreadable", &[])));
+    let watch = match read_watch() {
+        Ok(Some(watch)) => watch,
+        Ok(None) => return Ok(None),
+        Err(_) => return unreadable(),
     };
     let until = Instant::now() + Duration::from_secs(watch.wait() - MARGIN);
     let _lock = lock(view, Some(until))?;
-    if read_watch()?.as_ref() != Some(&watch) {
-        return Ok(None);
+    match read_watch() {
+        Ok(current) if current.as_ref() == Some(&watch) => {}
+        Ok(_) => return Ok(None),
+        Err(_) => return unreadable(),
     }
-    let head = head(repo)?;
+    let checkout = git::checkout_root(repo)?;
+    let repo = checkout.as_path();
     // A tool that commits its own work is reported on as well: against the commit it began from.
-    let seen = Seen::load(view)
+    let saved = match Seen::load(view) {
+        Ok(saved) => saved,
+        Err(problem) => return Ok(Some(problem)),
+    };
+    let prefix = guard::project_prefix(repo, &view.ws.source)?;
+    let (head, mut open) = current_digests_in(repo, &prefix)?;
+    let seen = saved
         .filter(|seen| {
             let ancestor = ["merge-base", "--is-ancestor", &seen.base, &head];
             seen.base == head || (!seen.base.is_empty() && git::run(repo, &ancestor).is_ok())
@@ -273,7 +304,6 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
             base: head.clone(),
             ..Seen::default()
         });
-    let mut open = changed(repo, &head)?;
     let blocked = blocked::latest(view);
     let widened = blocked::approval::latest(view);
     if seen.base == head
@@ -287,7 +317,7 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
     let mut now = if seen.base == head {
         open.clone()
     } else {
-        let mut now = changed(repo, &seen.base)?;
+        let mut now = working_digests_in(repo, &seen.base, &prefix)?;
         if let Some(here) = committed_here(repo, &seen.base) {
             now.retain(|file, _| here.contains(file));
         }
@@ -296,13 +326,7 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
         now.extend(open.clone());
         now
     };
-    let root = archmap_infra::map_code::root_of(view.ws);
-    let in_view = |file: &str| {
-        root.is_empty()
-            || file
-                .strip_prefix(&root)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
+    let in_view = |file: &str| file.starts_with(&prefix);
     now.retain(|file, content| in_view(file) && seen.files.get(file) != Some(content));
     let new_refusal = blocked.is_some() && blocked != seen.blocked;
     let new_approval = widened.is_some() && widened != seen.widened;
@@ -325,7 +349,7 @@ pub fn run(view: &View) -> Result<Option<String>, String> {
                 if !report["report"]["test"].is_null() {
                     // A user or another tool may edit while the test runs.
                     // Only acknowledge the versions the report actually saw.
-                    let mut after = changed(repo, &head)?;
+                    let mut after = working_digests_in(repo, &head, &prefix)?;
                     open.retain(|file, content| after.get(file) == Some(content));
                     after.retain(|file, _| in_view(file) && !open.contains_key(file));
                     during_test = after;
@@ -364,10 +388,12 @@ fn report(
     let mut command = Command::new(exe);
     command
         .arg("--repo")
-        .arg(&view.ws.source)
+        .arg(&view.ws.repo)
         .arg("--map")
         .arg(view.path)
-        .args(["report", "--no-open", "--json", "--listed", "--since", base]);
+        .arg("report")
+        .arg(&view.ws.source)
+        .args(["--no-open", "--json", "--listed", "--since", base]);
     if let Some(test) = test {
         command.arg("--test").arg(test);
     }
@@ -470,6 +496,7 @@ fn stop(child: &mut Child) {
 
 /// The report in a few lines: whether to accept it, what stands out, and where the rest is.
 fn told(made: &Value, during_test: &Files) -> String {
+    let path_line = |file: &str| format!("  {}", crate::quick::clean(file));
     let report = &made["report"];
     if report.is_null() {
         return say(
@@ -501,7 +528,7 @@ fn told(made: &Value, during_test: &Files) -> String {
     match scope["state"].as_str() {
         Some("out") => {
             lines.push(say("finish-out", &[("count", &out.len())]));
-            lines.extend(out.iter().take(SAID).map(|f| format!("  {f}")));
+            lines.extend(out.iter().take(SAID).map(|f| path_line(f)));
             if out.len() > SAID {
                 let more = say("oneshot-problems-more", &[("count", &(out.len() - SAID))]);
                 lines.push(format!("  {more}"));
@@ -518,7 +545,7 @@ fn told(made: &Value, during_test: &Files) -> String {
                 .iter()
                 .take(SAID)
                 .filter_map(Value::as_str)
-                .map(|f| format!("  {f}")),
+                .map(path_line),
         );
         if files.len() > SAID {
             lines.push(say(
@@ -538,6 +565,19 @@ fn told(made: &Value, during_test: &Files) -> String {
     if let Some(count) = report["widenedCount"].as_u64().filter(|n| *n > 0) {
         lines.push(say("finish-widened", &[("count", &count)]));
     }
+    if report["auditIncomplete"] == true {
+        lines.push(say("blocked-audit-damaged", &[]));
+    } else if let Some(count) = report["unrecordedCount"].as_u64() {
+        lines.push(say("blocked-audit-missing", &[("count", &count)]));
+    }
+    if report["blockedUnreadable"] == true {
+        let warning = if report["blocked"]["incomplete"] == true {
+            "blocked-log-damaged"
+        } else {
+            "blocked-read-failed"
+        };
+        lines.push(say(warning, &[]));
+    }
     lines.push(if report["test"].is_null() {
         say("finish-no-test", &[])
     } else {
@@ -548,12 +588,7 @@ fn told(made: &Value, during_test: &Files) -> String {
     });
     if !during_test.is_empty() {
         lines.push(say("finish-during-test", &[]));
-        lines.extend(
-            during_test
-                .keys()
-                .take(SAID)
-                .map(|file| format!("  {file}")),
-        );
+        lines.extend(during_test.keys().take(SAID).map(|file| path_line(file)));
         if during_test.len() > SAID {
             lines.push(say(
                 "oneshot-problems-more",
@@ -562,7 +597,7 @@ fn told(made: &Value, during_test: &Files) -> String {
         }
     }
     if let Some(page) = made["html"].as_str() {
-        lines.push(say("finish-page", &[("path", &page)]));
+        lines.push(say("finish-page", &[("path", &crate::quick::clean(page))]));
     }
     lines.join("\n")
 }
@@ -589,6 +624,17 @@ pub fn setup_digests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_bytes_past_the_stop_limit_cannot_turn_a_prefix_into_a_valid_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let mut bytes =
+            serde_json::to_vec(&serde_json::json!({"hook_event_name":"Stop","cwd":root})).unwrap();
+        bytes.resize(8 * 1024 * 1024, b' ');
+        bytes.push(b'x');
+        assert!(!stopped(bytes.as_slice(), &root));
+    }
 
     #[test]
     fn changes_during_tests_show_the_count_of_additional_files() {

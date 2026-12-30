@@ -214,6 +214,46 @@ fn project(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn local_guard_changes_notify_an_open_window_without_sending_notes_or_account_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let map = project(&root);
+    let repo = root.join("repo");
+    let ws = archmap_infra::Workspace {
+        repo: repo.clone(),
+        source: repo.clone(),
+    };
+    let path = |name| {
+        archmap_infra::guide::index::local_file(&ws, &map, Some(&root.join("activity")), name)
+            .unwrap()
+    };
+    let selection = path("selection.json");
+    let receipt = path("widened.jsonl");
+    let mut host = Host::start(&root);
+    host.call("openProject", json!({"map":map})).unwrap();
+    let generation = |h: &Host| h.state["guardReview"].as_u64().unwrap();
+    let initial = generation(&host);
+    fs::create_dir_all(selection.parent().unwrap()).unwrap();
+    fs::write(&selection, "{}").unwrap();
+    host.until("a newly configured limit", |h| generation(h) > initial);
+    let active = generation(&host);
+    fs::write(
+        &receipt,
+        "{\"actor\":\"LOCAL-ACCOUNT\",\"reason\":\"LOCAL-REASON\"}\n",
+    )
+    .unwrap();
+    host.until("approval without any Git change", |h| {
+        generation(h) > active
+    });
+    let published = serde_json::to_string(&host.state).unwrap();
+    assert!(!published.contains("LOCAL-ACCOUNT") && !published.contains("LOCAL-REASON"));
+    let approved = generation(&host);
+    fs::remove_file(&selection).unwrap();
+    host.until("guard disconnected", |h| generation(h) > approved);
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn discovered_pages_need_confirmation_and_stay_independent_after_draft_review() {
     let tmp = tempfile::tempdir().unwrap();
     let root = dunce(tmp.path());
@@ -3829,6 +3869,77 @@ fn an_agents_map_update_is_taken_item_by_item_and_a_bad_one_is_refused_whole() {
         taken["stages"][0]["nodes"][0]["title"], "创建",
         "the words left out stay as they were"
     );
+}
+
+#[test]
+fn package_watches_index_only_changes_in_main_and_linked_worktrees() {
+    let Some(engine) = engine() else {
+        eprintln!("skipped: no code engine on this machine");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce(temp.path());
+    let main = root.join("repo");
+    let linked = root.join("linked");
+    let package = main.join("packages/cart");
+    fs::create_dir_all(package.join("docs")).unwrap();
+    fs::write(package.join("docs/arch-map.json"), json!({
+        "schema":2, "project":"cart","root":".","stages":[
+            {"id":"A","main":true,"name":"Shop","nodes":[{"id":"A1","title":"Pay","code":["pay.py:pay"]}]}
+        ]
+    }).to_string()).unwrap();
+    let original = "def pay():\n    return 1\n";
+    fs::write(package.join("pay.py"), original).unwrap();
+    fs::write(main.join("pay.py"), "def pay():\n    return 2\n").unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-qm", "fixture"]);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    for tree in [&main, &linked] {
+        let repo = tree.join("packages/cart");
+        // Each checkout can have different line endings under core.autocrlf.
+        let before = fs::read(repo.join("pay.py")).unwrap();
+        let other = git(tree, &["rev-parse", "HEAD:pay.py"]);
+        git(tree, &["add", "--chmod=+x", "pay.py"]);
+        let mut host = Host::start_with(&root, &[("COEVON_CBM", &engine)]);
+        host.call(
+            "openProject",
+            json!({"map":repo.join("docs/arch-map.json"),"repo":repo}),
+        )
+        .unwrap();
+        let count = |host: &mut Host, n| {
+            host.until("index-only change in the selected package", |h| {
+                let Some(w) = h.state.get("workspace") else {
+                    return false;
+                };
+                assert!(w["problem"].is_null(), "{w}");
+                w["files"].as_u64() == Some(n)
+            });
+        };
+        count(&mut host, 0);
+        git(
+            tree,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("100644,{other},packages/cart/pay.py"),
+            ],
+        );
+        count(&mut host, 1);
+        git(tree, &["restore", "--staged", "--", "packages/cart/pay.py"]);
+        count(&mut host, 0);
+        assert_eq!(fs::read(repo.join("pay.py")).unwrap(), before);
+    }
 }
 
 #[test]

@@ -74,22 +74,11 @@ impl PreviewTree {
             main: main.into(),
             dir,
         };
-        git::run(
-            main,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "add",
-                "--detach",
-                "--",
-                tree.path()
-                    .to_str()
-                    .ok_or(say("revert-checkout-temporary-worktree-s-path", &[]))?,
-                start,
-            ],
-        )
-        .map_err(|_| say("revert-checkout-revert-s-temporary-worktree", &[]))?;
+        if tree.path().to_str().is_none() {
+            return Err(say("revert-checkout-temporary-worktree-s-path", &[]));
+        }
+        archmap_infra::worktree::detached_preview(main, tree.path(), start)
+            .map_err(|_| say("revert-checkout-revert-s-temporary-worktree", &[]))?;
         Ok(tree)
     }
 

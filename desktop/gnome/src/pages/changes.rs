@@ -14,6 +14,7 @@ use crate::{col, row, tr, version};
 use adw::prelude::*;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub struct Changes {
@@ -25,6 +26,7 @@ pub struct Changes {
     blocked: RefCell<Option<(String, Blocked)>>,
     asked: RefCell<String>,
     request: Cell<u64>,
+    reasons: RefCell<BTreeMap<String, String>>,
 }
 
 fn on_map(id: &str) -> gtk::Button {
@@ -172,11 +174,20 @@ impl Changes {
             blocked: Default::default(),
             asked: Default::default(),
             request: Cell::new(0),
+            reasons: RefCell::default(),
         }
     }
     /// The page is turned to: the guard may have refused something since.
     pub fn opened(&self) {
         self.asked.borrow_mut().clear();
+    }
+    pub(super) fn reason(&self, key: &str) -> String {
+        self.reasons.borrow().get(key).cloned().unwrap_or_default()
+    }
+    pub(super) fn remember_reason(&self, key: &str, note: &str) {
+        if let Some(value) = self.reasons.borrow_mut().get_mut(key) {
+            note.clone_into(value);
+        }
     }
     /// Asks what the guard refused, once for each state of the map and the code. A limit that can't be read says so where
     /// it is set.
@@ -189,7 +200,12 @@ impl Changes {
         self.request.set(request);
         let d = d.clone();
         kit::go(async move {
-            let found = blocked::read(&d, &[], None).await.unwrap_or_default();
+            let found = blocked::read(&d, &[], None).await.unwrap_or_else(|_| {
+                Some(Blocked {
+                    audit_warning: Some(tr!("blocked-read-failed")),
+                    ..Default::default()
+                })
+            });
             let a = app();
             let changes = &a.pages().changes;
             if request == changes.request.get() {
@@ -198,15 +214,35 @@ impl Changes {
         });
     }
     pub fn set_blocked(&self, d: &MapData, found: Option<Blocked>) {
-        if app()
-            .data()
-            .is_none_or(|current| current.path != d.path || current.repo() != d.repo())
-        {
+        if !blocked::current(d) {
             return;
         }
         self.request.set(self.request.get() + 1);
-        let found = found.map(|b| (version!(d.path, d.repo()), b));
+        let found = found.map(|b| (version!(d.path, d.repo(), d.doc.revision), b));
         if *self.blocked.borrow() != found {
+            let mut next = BTreeMap::new();
+            if let Some((map, review)) = &found {
+                let same = self
+                    .blocked
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(prior, _)| prior == map);
+                if let Some(pending) = &review.blocked {
+                    for file in &pending.connected {
+                        if let Some(key) = file.draft_key.as_ref().filter(|_| file.can_allow) {
+                            next.insert(
+                                key.clone(),
+                                if same {
+                                    self.reason(key)
+                                } else {
+                                    String::new()
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            *self.reasons.borrow_mut() = next;
             *self.blocked.borrow_mut() = found;
             self.refresh();
         }
@@ -218,6 +254,10 @@ impl Changes {
     pub fn refresh(&self) {
         let a = app();
         let Some(d) = a.data() else {
+            self.request.set(self.request.get() + 1);
+            self.asked.borrow_mut().clear();
+            self.blocked.borrow_mut().take();
+            self.reasons.borrow_mut().clear();
             self.head.clear();
             self.rows.clear();
             return;
@@ -254,7 +294,7 @@ impl Changes {
             .blocked
             .borrow()
             .as_ref()
-            .filter(|(map, _)| *map == version!(d.path, d.repo()))
+            .filter(|(map, _)| *map == version!(d.path, d.repo(), d.doc.revision))
             .map(|(_, b)| b.clone());
         // First: a file let in now is there for the tool's next edit.
         let show = |mut cards: Vec<Item>| {

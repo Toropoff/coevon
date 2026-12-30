@@ -102,26 +102,39 @@ pub(super) fn checkout<T>(
     commit: &str,
     run: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
+    let root = git::checkout_root(&ws.repo)?;
+    let package = ws
+        .repo
+        .strip_prefix(&root)
+        .map_err(|_| "WORKSPACE_MISMATCH")?;
     let scratch = tempfile::Builder::new()
         .prefix("coevon-probe-")
         .tempdir()
         .map_err(|e| e.to_string())?;
     let parent = dunce::canonicalize(scratch.path()).map_err(|e| e.to_string())?;
-    if parent.starts_with(&ws.repo) {
+    if parent.starts_with(&root) {
         return Err("Temporary folder must be outside the checkout".into());
     }
     let path = parent.join("project");
     // A failed checkout hook can leave an already registered worktree behind.
-    let added = match worktree::detached(&ws.repo, &path, commit) {
+    let added = match worktree::detached(&root, &path, commit) {
         Err(e) if !path.join(".git").is_file() => return Err(e),
         result => result,
     };
     let mut checkout = Checkout {
-        repo: &ws.repo,
+        repo: &root,
         path: &path,
         active: true,
     };
-    let result = added.and_then(|()| run(&path));
+    let result = added.and_then(|()| {
+        // Git always materializes the whole checkout. Run the selected package,
+        // never a same-named file at the top or a link in the historical tree.
+        let project = path.join(package);
+        if !project.is_dir() || dunce::canonicalize(&project).ok().as_ref() != Some(&project) {
+            return Err("WORKSPACE_MISMATCH".into());
+        }
+        run(&project)
+    });
     if let Err(e) = checkout.release() {
         let path = scratch.keep();
         let detail = result.err().unwrap_or_default();

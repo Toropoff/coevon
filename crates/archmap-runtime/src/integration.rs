@@ -127,6 +127,13 @@ pub(crate) fn dirty_paths(repo: &Path) -> Result<Vec<String>, String> {
 fn check_target(w: &Worktree) -> Result<(), String> {
     check_checkout(&w.main, &w.target, &w.base).map_err(String::from)
 }
+
+fn check_task_tip(w: &Worktree, tip: &str) -> Result<(), String> {
+    check_branch(&w.repo, &w.branch, tip).map_err(|e| match e {
+        CheckoutError::Moved { .. } => say("integration-task-branch-changed", &[]),
+        other => String::from(other),
+    })
+}
 pub(crate) struct MergeLease(std::fs::File);
 
 impl MergeLease {
@@ -204,6 +211,10 @@ pub(crate) fn content(
 }
 impl Coordinator {
     pub fn prepare(&self, w: &Worktree) -> Result<Confirmation, String> {
+        self.prepare_candidate(w).map(|(form, _)| form)
+    }
+
+    fn prepare_candidate(&self, w: &Worktree) -> Result<(Confirmation, String), String> {
         let receipt = self
             .receipt
             .as_ref()
@@ -221,12 +232,12 @@ impl Coordinator {
             return Err(say("integration-task-target-branch-or", &[]));
         }
         git::ensure_idle(&w.repo)?;
-        let expected = w.snapshot()?;
+        let (expected, tip) = w.snapshot_with_head()?;
         if receipt.snapshot != expected
             && !receipt
                 .accepted_tree
                 .as_ref()
-                .map(|proof| proof.matches_commit(w))
+                .map(|proof| proof.matches_commit(w, &tip))
                 .transpose()?
                 .unwrap_or(false)
         {
@@ -246,7 +257,7 @@ impl Coordinator {
         {
             return Err(say("integration-external-map-has-no", &[]));
         }
-        Ok(Confirmation {
+        let form = Confirmation {
             attempt: self.attempt,
             target: w.target.clone(),
             base: w.base.clone(),
@@ -255,7 +266,9 @@ impl Coordinator {
             message: String::new(),
             external_map,
             confirm_external: false,
-        })
+        };
+        check_task_tip(w, &tip)?;
+        Ok((form, tip))
     }
     pub fn commit_and_merge(
         &self,
@@ -268,7 +281,7 @@ impl Coordinator {
             .parent()
             .ok_or(say("integration-task-folder-missing", &[]))?;
         let _task_lock = MergeLease::acquire(&task.join("v31-merge.lock"))?;
-        let live = self.prepare(w)?;
+        let (live, head) = self.prepare_candidate(w)?;
         if live.snapshot != confirmed.snapshot
             || live.base != confirmed.base
             || live.target != confirmed.target
@@ -278,9 +291,6 @@ impl Coordinator {
             || confirmed.message.trim().is_empty()
         {
             return Err(say("integration-review-sheet-changed-or", &[]));
-        }
-        if git::text(&w.repo, &["symbolic-ref", "--short", "HEAD"])? != w.branch {
-            return Err(say("integration-task-branch-changed", &[]));
         }
         if live.external_map.is_some() && !confirmed.confirm_external {
             return Err(say("integration-review-tick-confirm-external", &[]));
@@ -294,6 +304,7 @@ impl Coordinator {
             if w.snapshot()? != confirmed.snapshot {
                 return Err(say("integration-external-map-s-review", &[]));
             }
+            check_task_tip(w, &head)?;
             let backup = w.apply_external(external)?;
             return Ok(MergeOutcome::ExternalMapApplied {
                 commit: live.base,
@@ -303,7 +314,6 @@ impl Coordinator {
         }
         let bytes = content(&w.repo, &live.files)?;
         let dirty = !git::is_clean(&w.repo)?;
-        let head = git::text(&w.repo, &["rev-parse", "HEAD"])?;
         if !git::command()
             .arg("-C")
             .arg(&w.repo)
@@ -345,6 +355,7 @@ impl Coordinator {
                 return Err(say("integration-files-changed-after-staging", &[]));
             }
             git::ensure_idle(&w.repo)?;
+            check_task_tip(w, &head)?;
             git::run(&w.repo, &["commit", "-m", &confirmed.message])?;
             let commit = git::text(&w.repo, &["rev-parse", "HEAD"])?;
             // A hook can leave the reviewed tree intact yet insert commits
@@ -400,6 +411,9 @@ impl Coordinator {
                     }
                 }
             }
+            // A post-commit hook can move or rename a branch without changing
+            // the tree. Do not advance the target on a different task branch.
+            check_task_tip(w, &commit)?;
             fast_forward(&w.main, &w.target, &w.base, &commit)?;
             Ok(())
         })();

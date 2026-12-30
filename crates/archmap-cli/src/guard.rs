@@ -1,6 +1,9 @@
 //! PreToolUse checks an explicit, revision-bound selection. This is a guard
 //! for structured edits, not a sandbox for shell commands or arbitrary tools.
-use super::quick::{clean, clip, View};
+use super::{
+    blocked::Op,
+    quick::{clean, clip, View},
+};
 use archmap_infra::{guide, i18n::say, map_edit, scope};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -38,7 +41,8 @@ pub struct Selection {
     /// A commit is checked too (`coevon init --agents --commits`).
     #[serde(default)]
     pub commits: bool,
-    /// The files connecting Coevon wrote or found, with the digest of what was in them: not a change by an agent.
+    /// Setup digests. Only known project setup files can exempt content from scope checks.
+    /// Keys starting with '/' bind local receipts and cannot name a Git path.
     #[serde(default)]
     pub setup: BTreeMap<String, String>,
     /// Files the person let in one by one after they were refused (`coevon blocked --allow`). Also in `files`.
@@ -62,6 +66,20 @@ pub fn digest(text: &[u8]) -> String {
 
 pub fn location(view: &View) -> Result<PathBuf, String> {
     guide::index::local_file(view.ws, view.path, view.activity_root, "selection.json")
+}
+
+/// Git reports paths from the checkout root. A limit chosen for a package uses
+/// paths from the package directory. Keep the boundary slash and literal names.
+pub fn project_prefix(checkout: &Path, project: &Path) -> Result<String, String> {
+    let rel = project
+        .strip_prefix(checkout)
+        .map_err(|_| "WORKSPACE_MISMATCH")?;
+    let mut prefix = String::new();
+    for part in rel.iter() {
+        prefix.push_str(part.to_str().ok_or("UTF-8 project path")?);
+        prefix.push('/');
+    }
+    Ok(prefix)
 }
 
 /// Serialize writers across hook processes. The lock survives replacement of either the selection or the log.
@@ -110,10 +128,9 @@ fn unprotected(view: &View, file: &str) -> Result<(), String> {
 }
 
 /// Whether one file can be let in by its name: there, a plain file, and not one of the protected ones.
-pub fn may_unlock(view: &View, file: &str) -> Result<(), String> {
+pub fn may_unlock(view: &View, file: &str) -> Result<std::fs::File, String> {
     unprotected(view, file)?;
     scope::open_plain(&view.ws.repo, file)
-        .map(drop)
         .map_err(|_| say("guard-locked", &[("file", &clip(&clean(file), 160))]))
 }
 
@@ -157,13 +174,25 @@ impl Selection {
         archmap_infra::evidence::digest(key.to_string().as_bytes())
     }
 
+    pub fn same_limit(&self, current: &Self) -> bool {
+        self.revision == current.revision
+            && self.source == current.source
+            && self.groups == current.groups
+            && self.added.is_subset(&current.added)
+            && self
+                .files
+                .difference(&self.added)
+                .eq(current.files.difference(&current.added))
+    }
+
     /// Whether a changed file is one the person allowed, or is still as Coevon's own setup left it.
     pub fn covers(&self, file: &str, now: impl FnOnce() -> Option<Vec<u8>>) -> bool {
         self.files.contains(file)
-            || self
-                .setup
-                .get(file)
-                .is_some_and(|known| now().is_some_and(|text| &digest(&text) == known))
+            || (crate::setup::FILES.contains(&file)
+                && self
+                    .setup
+                    .get(file)
+                    .is_some_and(|known| now().is_some_and(|text| &digest(&text) == known)))
     }
 
     pub fn load(view: &View) -> Result<Option<Self>, String> {
@@ -187,41 +216,86 @@ impl Selection {
     }
 }
 
-pub const MAX_PATCH_FILES: usize = 256;
+const MAX_PATCH_FILES: usize = 256;
 
-fn patch_files(command: &str) -> Result<Vec<PathBuf>, String> {
+/// A refused malformed command cannot establish an offer to widen the limit.
+/// Parse the same complete headers for enforcement and for the audit log.
+pub(super) fn patch(command: &str) -> Result<Vec<(&Path, Op)>, String> {
     let invalid = || say("guard-patch", &[]);
-    let mut lines = command.trim().lines();
+    let mut lines = command.trim().lines().peekable();
     if lines.next() != Some("*** Begin Patch") {
         return Err(invalid());
     }
     let mut files = vec![];
+    let mut needs_change = false;
     while let Some(line) = lines.next() {
+        if line.starts_with("*** ") && needs_change {
+            return Err(invalid());
+        }
         if line == "*** End Patch" {
             if !files.is_empty() && lines.next().is_none() {
                 return Ok(files);
             }
             return Err(invalid());
         }
-        if let Some(path) = line.strip_prefix("*** Update File: ") {
+        if let Some((path, op)) = [
+            ("*** Update File: ", Op::Edit),
+            ("*** Add File: ", Op::Create),
+            ("*** Delete File: ", Op::Delete),
+        ]
+        .into_iter()
+        .find_map(|(head, op)| Some((line.strip_prefix(head)?, op)))
+        {
             if path.is_empty() || path.trim() != path || files.len() >= MAX_PATCH_FILES {
                 return Err(invalid());
             }
-            files.push(PathBuf::from(path));
+            if op == Op::Edit && lines.peek().is_some_and(|s| s.starts_with("*** Move to: ")) {
+                let target = lines
+                    .next()
+                    .and_then(|s| s.strip_prefix("*** Move to: "))
+                    .ok_or_else(invalid)?;
+                if target.is_empty() || target.trim() != target || files.len() + 2 > MAX_PATCH_FILES
+                {
+                    return Err(invalid());
+                }
+                files.push((Path::new(path), Op::Move));
+                files.push((Path::new(target), Op::Move));
+            } else {
+                files.push((Path::new(path), op));
+                needs_change = op == Op::Edit;
+            }
         } else if line == "*** End of File" && !files.is_empty() {
             // This ends a hunk, not the patch. Check the next file too.
             continue;
-        } else if line.starts_with("*** ") {
-            // A move has two endpoints. An addition or deletion cannot be
-            // checked as an edit to the existing frozen file.
-            return Err(say("guard-only-edit", &[]));
         } else if files.is_empty()
             || !(line.is_empty() || line.starts_with([' ', '+', '-']) || line.starts_with("@@"))
         {
             return Err(invalid());
+        } else if line.starts_with(['+', '-']) {
+            needs_change = false;
         }
     }
     Err(invalid())
+}
+
+fn patch_files(command: &str) -> Result<Vec<PathBuf>, String> {
+    let entries = patch(command)?;
+    if entries.iter().any(|(_, op)| *op != Op::Edit) {
+        return Err(say("guard-only-edit", &[]));
+    }
+    Ok(entries
+        .into_iter()
+        .map(|(path, _)| path.to_owned())
+        .collect())
+}
+
+impl Options {
+    pub fn read_event(&self) -> Result<Option<Value>, String> {
+        self.file
+            .is_empty()
+            .then(|| event(std::io::stdin().lock()))
+            .transpose()
+    }
 }
 
 fn event(input: impl Read) -> Result<Value, String> {
@@ -261,6 +335,30 @@ fn asked(v: &Value) -> Result<(PathBuf, Vec<PathBuf>), String> {
     Ok((cwd, files))
 }
 
+pub(super) fn valid_cwd(root: &Path, cwd: &Path) -> bool {
+    cwd.is_absolute()
+        && cwd.starts_with(root)
+        && dunce::canonicalize(cwd).ok().as_deref() == Some(cwd)
+}
+
+/// Path equality can erase interior './' and doubled separators even when
+/// the spelling tested against selection.files is different. Share that exact
+/// spelling with the refusal log. A directory suffix never names a file.
+pub(super) fn requested_name<'a>(root: &Path, path: &'a Path) -> Option<std::borrow::Cow<'a, str>> {
+    let raw = path.to_str()?;
+    if raw.ends_with(std::path::is_separator)
+        || raw
+            .strip_suffix('.')
+            .is_some_and(|s| s.ends_with(std::path::is_separator))
+    {
+        return None;
+    }
+    let relative = path.strip_prefix(root).ok()?.to_str()?;
+    #[cfg(windows)]
+    let relative = relative.replace('\\', "/");
+    Some(relative.into())
+}
+
 fn check(
     root: &Path,
     selection: &Selection,
@@ -268,23 +366,19 @@ fn check(
     paths: Vec<PathBuf>,
 ) -> Result<(), String> {
     let outside = || say("guard-outside", &[]);
-    if !cwd.is_absolute()
-        || !cwd.starts_with(root)
-        || dunce::canonicalize(cwd).ok().as_deref() != Some(cwd)
-    {
+    if !valid_cwd(root, cwd) {
         return Err(outside());
     }
     for path in paths {
         let full = cwd.join(path);
-        let relative = full
-            .strip_prefix(root)
-            .map_err(|_| outside())?
-            .to_str()
-            .ok_or_else(outside)?;
-        #[cfg(windows)]
-        let file = &*relative.replace('\\', "/");
-        #[cfg(not(windows))]
-        let file = relative;
+        let relative = requested_name(root, &full).ok_or_else(|| {
+            if full.starts_with(root) {
+                say("guard-event", &[])
+            } else {
+                outside()
+            }
+        })?;
+        let file = relative.as_ref();
         if !selection.files.contains(file) || scope::open_plain(root, file).is_err() {
             return Err(say("guard-locked", &[("file", &clip(&clean(file), 160))]));
         }
@@ -292,7 +386,7 @@ fn check(
     Ok(())
 }
 
-pub fn run(view: &View, options: Options) -> Result<(), String> {
+pub fn run(view: &View, options: Options, event: Option<Value>) -> Result<(), String> {
     map_edit::check_scope(view.path, Some(&view.ws.repo))?;
     let selected = Selection::load(view)?.ok_or_else(|| say("guard-none", &[]))?;
     let refused = |e: String| {
@@ -304,7 +398,7 @@ pub fn run(view: &View, options: Options) -> Result<(), String> {
     if !options.file.is_empty() {
         return check(&view.ws.repo, &selected, &view.ws.repo, options.file).map_err(refused);
     }
-    let event = event(std::io::stdin().lock())?;
+    let event = event.ok_or_else(|| say("guard-event", &[]))?;
     let answer = asked(&event)
         .and_then(|(cwd, files)| check(&view.ws.repo, &selected, &cwd, files).map_err(refused));
     if answer.is_err() && !options.probe {

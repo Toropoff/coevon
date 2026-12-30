@@ -62,7 +62,7 @@ fn insert(tree: &mut Tree, file: &str) {
 
 fn inventory(ws: &Workspace, kind: Kind, cancel: &AtomicBool) -> Result<Tree, String> {
     let mut tree = Tree::from([(".".to_owned(), Vec::new())]);
-    if ws.repo.join(".git").exists() {
+    if git::enclosing_checkout(&ws.repo).is_some() {
         // Git knows both spellings of names that collide on case-insensitive
         // filesystems. A listing never needs to download a missing blob.
         let bytes = git::run(
@@ -640,6 +640,25 @@ mod tests {
             .flat_map(|s| s["nodes"].as_array().unwrap())
             .find(|n| n["title"] == title)
             .unwrap_or_else(|| panic!("no step {title}: {map:#}"))
+    }
+
+    #[test]
+    fn package_overview_uses_the_parent_checkouts_ignore_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap();
+        git::run(&repo, &["init", "-q"]).unwrap();
+        let package = repo.join("payments");
+        fs::create_dir(&package).unwrap();
+        fs::write(repo.join(".gitignore"), "draft.py\n").unwrap();
+        fs::write(repo.join("other.py"), "unrelated").unwrap();
+        fs::write(package.join("draft.py"), "ignored").unwrap();
+        fs::write(package.join("main.py"), "visible").unwrap();
+        let ws = Workspace {
+            repo: package.clone(),
+            source: package,
+        };
+        let tree = inventory(&ws, Kind::Folders, &AtomicBool::new(false)).unwrap();
+        assert_eq!(tree["."], ["main.py"]);
     }
 
     #[test]

@@ -686,6 +686,12 @@ fn run(mut args: Parsed) -> Result<(), String> {
         );
         return Ok(());
     }
+    // A hook can be started long before its pipe is closed. Resolve the map and the
+    // selection for the complete request, never for a previous permission snapshot.
+    let guard_event = match &args.command {
+        Command::Guard(options) => options.read_event()?,
+        _ => None,
+    };
     let bytes = std::fs::read(&full).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!("没有地图文件：{}", full.display())
@@ -733,6 +739,7 @@ fn run(mut args: Parsed) -> Result<(), String> {
                     activity_root: activity_root.as_deref(),
                 },
                 options,
+                guard_event,
             );
         }
         Command::CommitCheck(commits::Options { activity_root })

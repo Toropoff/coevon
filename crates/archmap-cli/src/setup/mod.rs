@@ -4,7 +4,9 @@ mod managed;
 mod mcp;
 mod plan;
 pub(crate) use mcp::{codex_mcp, verify_mcp};
-pub(crate) use plan::{open_append, read as read_managed, read_bytes as read_managed_bytes};
+pub(crate) use plan::{
+    open_append, read as read_managed, read_bytes as read_managed_bytes, read_up_to,
+};
 
 use super::{
     blocked::{self, approval},
@@ -281,7 +283,11 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
         }
         let wanted = new.as_ref().is_some_and(|s| s.commits);
         if wanted || had {
-            managed::commit_hook(&mut plan, &exe, view, wanted)?;
+            let previous = prior
+                .as_ref()
+                .filter(|s| s.commits)
+                .map(|s| s.command.as_str());
+            managed::commit_hook(&mut plan, &exe, view, previous, wanted)?;
         }
     }
     let mut watch = None;
@@ -364,19 +370,15 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
     let _lock = (!options.preview && (new.is_some() || before.is_some()))
         .then(|| guard::lock(view))
         .transpose()?;
-    plan.change(chosen, |v| {
-        if v != before.as_deref() {
-            return Err(plan::conflict());
-        }
-        to_text(if new.is_some() { &new } else { &saved })
-    })?;
-    if new.is_some() || (removing && before.is_some()) {
+    let resetting = new.is_some() || (removing && before.is_some());
+    if resetting {
         // Retire both journals with this limit. A failed hook probe restores both.
         for (name, path) in [
             ("blocked.jsonl", blocked::location(view)),
             ("widened.jsonl", approval::location(view)),
+            ("widened.index", approval::bindings(view)),
         ] {
-            if let Err(problem) = path.and_then(|path| plan.change(path, |_| Ok(None))) {
+            if let Err(problem) = path.and_then(|path| plan.retire_log(path)) {
                 // A damaged log must not prevent a person from disconnecting the hooks.
                 if !removing {
                     return Err(problem);
@@ -385,19 +387,45 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
             }
         }
     }
+    // Activate the replacement last. A busy old refusal log must never be
+    // offered as evidence for the new limit, even if undoing a write fails.
+    plan.change(chosen.clone(), |v| {
+        if v != before.as_deref() {
+            return Err(plan::conflict());
+        }
+        to_text(if new.is_some() { &new } else { &saved })
+    })?;
     if !options.preview {
-        plan.apply(|| {
+        let map_current = || {
             if fs::read(view.path).map_err(|e| e.to_string())? != view.bytes {
                 return Err(say("guide-agent-stale", &[]));
             }
-            if let Some(selection) = &new {
-                verify_guard(view, selection)?;
-            }
-            if has_watch {
-                finish::begin(view, prior_watch.as_ref(), watch.as_ref(), &plan.paths())?;
-            }
             Ok(())
-        })?;
+        };
+        let rollback = if resetting {
+            plan::Rollback::Selection(&chosen)
+        } else {
+            plan::Rollback::Independent
+        };
+        plan.apply_checked(
+            rollback,
+            |path| {
+                if path == chosen {
+                    map_current()?;
+                }
+                Ok(())
+            },
+            || {
+                map_current()?;
+                if let Some(selection) = &new {
+                    verify_guard(view, selection)?;
+                }
+                if has_watch {
+                    finish::begin(view, prior_watch.as_ref(), watch.as_ref(), &plan.paths())?;
+                }
+                Ok(())
+            },
+        )?;
         if reporting && watch.is_none() && prior_watch.is_some() {
             finish::forget(view);
         }
@@ -414,34 +442,92 @@ fn configure(view: &View, options: Options, created: bool) -> Result<Value, Stri
     )
 }
 
+/// Retain only fingerprints when clearing refusals revealed that a legacy
+/// decision belonged to a different selection. The caller holds the writer lock.
+pub(crate) fn remember_detached(view: &View, detached: BTreeSet<String>) -> Result<(), String> {
+    if detached.is_empty() {
+        return Ok(());
+    }
+    let mut plan = Plan::default();
+    plan.change(approval::bindings(view)?, |old| {
+        let mut index = approval::read_bindings(old)?;
+        index.extend(detached);
+        serde_json::to_string(&index)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })?;
+    plan.apply(|| Ok(()))
+}
+
 /// The caller holds the selection lock from checking the recorded refusals through this write.
 pub(crate) fn widen(
     view: &View,
     mut selection: Selection,
     approvals: Vec<blocked::Approval>,
 ) -> Result<Selection, String> {
-    let before = to_text(&Some(&selection))?;
     let mut plan = Plan::default();
-    // Prepare the journal first. Replacing selection.json commits the batch for both old and
-    // new hooks. Plan rolls back the journal if installing or verifying the selection fails.
-    plan.change(approval::location(view)?, |old| {
-        approval::append(old, &selection, &approvals).map(Some)
-    })?;
-    for approval in approvals {
-        selection.add(view, &approval.file)?;
-    }
-    plan.change(guard::location(view)?, |old| {
-        if old != before.as_deref() {
+    // The index must precede the journal: after a crash no newly prepared
+    // row can look like a legacy approval. The permission file commits last.
+    let journal = approval::location(view)?;
+    let index = approval::bindings(view)?;
+    let prior = plan::read(&journal)?;
+    let previous_index = plan::read(&index)?;
+    let (fingerprints, lines) = approval::prepare(
+        view,
+        prior.as_deref(),
+        previous_index.as_deref(),
+        &selection,
+        &approvals,
+    )?;
+    plan.change(index.clone(), |old| {
+        if old != previous_index.as_deref() {
             return Err(plan::conflict());
+        }
+        Ok(Some(fingerprints.clone()))
+    })?;
+    plan.change(journal.clone(), |old| {
+        if old != prior.as_deref() {
+            return Err(plan::conflict());
+        }
+        Ok(Some(lines.clone()))
+    })?;
+    let chosen = guard::location(view)?;
+    plan.change(chosen.clone(), |old| {
+        // Older clients may omit default fields and a text editor may change
+        // whitespace. Compare the decoded limit, then let Plan guard the exact
+        // input bytes through installation and possible rollback.
+        let saved = old.and_then(|text| serde_json::from_str::<Selection>(text).ok());
+        if saved.as_ref() != Some(&selection) {
+            return Err(plan::conflict());
+        }
+        for approval in &approvals {
+            selection.add(view, &approval.file)?;
+            approval.bind(&mut selection);
         }
         to_text(&Some(&selection))
     })?;
-    plan.apply(|| {
+    let map_current = || {
         if fs::read(view.path).map_err(|e| e.to_string())? != view.bytes {
             return Err(say("guide-agent-stale", &[]));
         }
         Ok(())
-    })?;
+    };
+    plan.apply_checked(
+        plan::Rollback::Ordered,
+        |path| {
+            if path == chosen {
+                approval::recheck(view, &approvals)?;
+                if plan::read(&index)?.as_ref() != Some(&fingerprints)
+                    || plan::read(&journal)?.as_ref() != Some(&lines)
+                {
+                    return Err(plan::conflict());
+                }
+                map_current()?;
+            }
+            Ok(())
+        },
+        map_current,
+    )?;
     Ok(selection)
 }
 

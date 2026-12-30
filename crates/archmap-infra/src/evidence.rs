@@ -68,6 +68,18 @@ pub fn packed(value: &Value) -> Vec<u8> {
 pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
+
+/// Hash the already checked handle without reopening its path or loading a whole
+/// file into memory. Do not follow a growing file past its original length.
+pub fn digest_exact(input: impl std::io::Read, length: u64) -> std::io::Result<String> {
+    use std::io;
+    let mut hash = Sha256::new();
+    let n = io::copy(&mut input.take(length.saturating_add(1)), &mut hash)?;
+    if n != length {
+        return Err(io::Error::other("file changed during review"));
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
 const PRODUCTS: &str =
     "log pyc o obj elf exe dll pdb zip png jpg jpeg ico pdf a so lib db sqlite su d cyclo";
 const SOURCES:&str="py pyw js mjs cjs jsx ts tsx mts cts vue svelte c cc cpp cxx c++ h hh hpp hxx ipp tpp inl ixx cppm ino pde m mm cu java kt kts scala cs swift dart groovy s asm a51 src inc go rs rb php lua ex exs sh bash ps1 psm1 zig v sv vhd r jl nim gd xaml csproj props targets toml cmake gradle ioc dts dtsi";
@@ -180,7 +192,7 @@ pub fn count_files(
         !count.over
     };
     let stopped = || cancel.load(Ordering::Acquire);
-    if repo.join(".git").exists() {
+    if crate::git::enclosing_checkout(repo).is_some() {
         let rel = scope
             .strip_prefix(repo)
             .map_err(err)?
@@ -346,7 +358,7 @@ pub(crate) fn source_identity(
     };
     let mut files = BTreeSet::new();
     let mut sparse_dirs = BTreeSet::new();
-    if repo.join(".git").exists() || commit.is_some() {
+    if commit.is_some() || crate::git::enclosing_checkout(repo).is_some() {
         let raw = git(&[
             "--literal-pathspecs",
             "ls-files",
@@ -728,6 +740,30 @@ mod snapshot_tests {
         ] {
             assert_eq!(sparse_prefix(path), None);
         }
+    }
+
+    #[test]
+    fn an_unborn_packages_manifest_obeys_ancestor_ignores_without_listing_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        crate::git::run(&root, &["init", "-q"]).unwrap();
+        let pkg = root.join("cart");
+        fs::create_dir(&pkg).unwrap();
+        fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+        fs::write(root.join("sibling.py"), "x=1").unwrap();
+        fs::write(pkg.join("ignored.py"), "x=2").unwrap();
+        fs::write(pkg.join("included.py"), "x=3").unwrap();
+        let snapshot = || source_identity(&pkg, &pkg, None).unwrap();
+        let initial = snapshot();
+        assert!(initial.commit.is_none());
+        assert_eq!(initial.manifest.keys().collect::<Vec<_>>(), ["included.py"]);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let count = count_files(&pkg, &pkg, 10, 10, &cancel).unwrap();
+        assert_eq!((count.files, count.code), (1, 1));
+        fs::write(root.join("sibling.py"), "x=4").unwrap();
+        assert_eq!(initial.workspace_snapshot, snapshot().workspace_snapshot);
+        fs::write(root.join(".gitignore"), "").unwrap();
+        assert!(snapshot().manifest.contains_key("ignored.py"));
     }
 
     #[test]

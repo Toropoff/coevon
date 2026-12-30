@@ -219,7 +219,7 @@ pub fn locate_error(doc: &MapDocument, ws: &Workspace, trace: &str) -> Result<Va
             register(file);
         }
     }
-    if ws.repo.join(".git").exists() {
+    if crate::git::enclosing_checkout(&ws.repo).is_some() {
         // Read the index once. Never pass paths from a trace to Git.
         let list = crate::git::run(&ws.source, &["ls-files", "-z", "--cached"])?;
         for name in list

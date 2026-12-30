@@ -2110,6 +2110,7 @@ function renderReport() {
   const out = r.scope.out || [];
   wrap.append(section(say('viewer-report-scope'), el('div', { class: 'answer card' + (out.length ? ' bad' : '') },
     el('div', { text: say('viewer-report-scope-' + r.scope.state, { count: r.scope.state === 'out' ? out.length : r.count }) }), r.scope.setup ? el('div', { class: 'note', text: say('viewer-report-scope-setup') }) : null, ...out.map(f => el('code', { text: f })))));
+  if (r.auditWarning) wrap.append(el('div', { class: 'answer card bad', text: r.auditWarning }));
   if (r.splitIndex && r.splitIndex.length) {
     const files = el('div', { class: 'answer card' });
     for (const file of r.splitIndex) files.append(el('code', { text: file }));
@@ -2118,7 +2119,7 @@ function renderReport() {
   for (const [key, title] of [['connected', 'viewer-blocked-connected'], ['other', 'viewer-blocked-other']]) {
     const rows = (r.blocked && r.blocked[key]) || [];
     if (rows.length) wrap.append(section(say(title), el('div', { class: 'rows' }, ...rows.map(b => el('div', { class: 'place card' },
-      el('div', { class: 'top' }, ...b.ops.map(op => el('span', { class: 'chip', text: say('viewer-blocked-' + op) })), el('bdi', { class: 'name', text: b.file }),
+      el('div', { class: 'top' }, ...b.ops.map(op => el('span', { class: 'chip', text: say('viewer-blocked-' + (op === 'edit' && b.rule === 'unavailable' ? 'unavailable' : op)) })), el('bdi', { class: 'name', text: b.file }),
         el('span', { class: 'note', text: say('viewer-blocked-times', { count: b.count }) })),
       b.via ? el('div', { class: 'note', text: say('viewer-blocked-via', { name: b.via }) }) : null)))));
     if (r.blocked && r.blocked.connectedCount != null) {

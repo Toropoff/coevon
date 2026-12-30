@@ -254,8 +254,16 @@ impl Index {
         if ws.source.join(".codebase-memory/graph.db.zst").exists() {
             return Err("INDEX_STALE: shared index present".into());
         }
-        if crate::git::checkout_root(&ws.repo)? != ws.repo {
-            return Err("WORKSPACE_MISMATCH: expected Git checkout root".into());
+        // Read a package in its own coordinates, just as git ls-files does
+        // below a checkout root. The private cache still belongs outside the
+        // entire checkout. Never accept an unrelated GIT_WORK_TREE binding.
+        let checkout = crate::git::checkout_root(&ws.repo)?;
+        if checkout != ws.repo
+            && (crate::git::enclosing_checkout(&ws.repo) != Some(checkout.as_path())
+                || dunce::canonicalize(&ws.repo).as_ref().ok() != Some(&ws.repo)
+                || dunce::canonicalize(&ws.source).as_ref().ok() != Some(&ws.source))
+        {
+            return Err("WORKSPACE_MISMATCH: unexpected Git checkout".into());
         }
         let config = build
             .as_ref()
@@ -265,7 +273,7 @@ impl Index {
         let contents = source_identity(&ws.repo, &ws.source, config.as_deref())?;
         let reader = reader()?;
         let binary = reader.path();
-        let cache = private_cache(&ws.repo)?;
+        let cache = private_cache(&checkout)?;
         // CBM treats an existing directory passed as a project name as a path.
         let name = format!(
             "index-{}",
@@ -348,10 +356,10 @@ impl Index {
             checked_at_end,
         };
         match alongside {
-            None => index.read_code(ws, &files, &prefix, progress)?,
+            None => index.read_code(&checkout, &files, &prefix, progress)?,
             Some(work) => std::thread::scope(|scope| {
                 let side = scope.spawn(work);
-                let read = index.read_code(ws, &files, &prefix, progress);
+                let read = index.read_code(&checkout, &files, &prefix, progress);
                 if let Err(panic) = side.join() {
                     std::panic::resume_unwind(panic);
                 }
@@ -364,7 +372,7 @@ impl Index {
     /// Has the reader read the listed `files`, leaving out any it crashes on, and checks what it made.
     fn read_code(
         &mut self,
-        ws: &Workspace,
+        checkout: &Path,
         files: &[unreadable::File],
         prefix: &str,
         progress: &(dyn Fn(&'static str) + Sync),
@@ -376,7 +384,7 @@ impl Index {
             return Err("ENGINE_ERROR: too many unreadable files".into());
         }
         if !left_out.is_empty() {
-            index.copy = Some(unreadable::copy_without(&ws.repo, files, &left_out)?);
+            index.copy = Some(unreadable::copy_without(checkout, files, &left_out)?);
         }
         progress("reading");
         crate::timings::mark("index");
@@ -384,7 +392,7 @@ impl Index {
             let target = match &index.copy {
                 Some(copy) => dunce::canonicalize(copy.path().join("source"))
                     .map_err(|e| format!("ENGINE_ERROR: {e}"))?,
-                None => ws.source.clone(),
+                None => index.source.clone(),
             };
             match index.call(
                 "index_repository",
@@ -399,7 +407,7 @@ impl Index {
                         progress("unreadable");
                         match unreadable::find(
                             &index.binary,
-                            &ws.repo,
+                            checkout,
                             files,
                             &left_out,
                             &index.cancel,
@@ -409,9 +417,9 @@ impl Index {
                         }
                         progress("reading");
                     }
-                    index.copy = Some(unreadable::copy_without(&ws.repo, files, &left_out)?);
+                    index.copy = Some(unreadable::copy_without(checkout, files, &left_out)?);
                     // A fresh cache, so nothing the crashed run left there is read again.
-                    index.cache = private_cache(&ws.repo)?;
+                    index.cache = private_cache(checkout)?;
                     index.name = format!(
                         "index-{}",
                         index.cache.path().file_name().unwrap().to_string_lossy()
@@ -424,7 +432,7 @@ impl Index {
         let read_from = match &index.copy {
             Some(copy) => dunce::canonicalize(copy.path().join("source"))
                 .map_err(|e| format!("ENGINE_ERROR: {e}"))?,
-            None => ws.source.clone(),
+            None => index.source.clone(),
         };
         if !left_out.is_empty() {
             let skipped: Vec<String> = left_out.iter().map(|f| format!("{prefix}{f}")).collect();

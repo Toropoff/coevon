@@ -23,7 +23,12 @@ pub fn concerns(repo: &Path) -> bool {
     let here = git::text(Path::new("."), &["rev-parse", "--show-toplevel"])
         .ok()
         .and_then(|top| dunce::canonicalize(top).ok());
-    here.is_some() && here == dunce::canonicalize(repo).ok()
+    let (Some(here), Ok(project)) = (here, dunce::canonicalize(repo)) else {
+        return false;
+    };
+    project == here
+        || (project.starts_with(&here)
+            && git::checkout_root(&project).is_ok_and(|root| root == here))
 }
 
 pub fn run(view: &View) -> Result<(), String> {
@@ -31,15 +36,19 @@ pub fn run(view: &View) -> Result<(), String> {
     let Some(selection) = Selection::load(view).map_err(refused)? else {
         return Ok(());
     };
-    let repo = &view.ws.repo;
-    let out: Vec<_> = staged(repo)?
+    let repo = git::checkout_root(&view.ws.repo)?;
+    let prefix = crate::guard::project_prefix(&repo, &view.ws.repo)?;
+    let out: Vec<_> = staged(&repo)?
         .into_iter()
         .filter(|(file, plain_content)| {
-            !selection.covers(file, || {
+            let Some(local) = file.strip_prefix(&prefix) else {
+                return true;
+            };
+            !selection.covers(local, || {
                 if !plain_content {
                     return None;
                 }
-                git::run(repo, &["cat-file", "blob", &format!(":0:{file}")]).ok()
+                git::run(&repo, &["cat-file", "blob", &format!(":0:{file}")]).ok()
             })
         })
         .map(|(file, _)| file)
@@ -48,7 +57,11 @@ pub fn run(view: &View) -> Result<(), String> {
         return Ok(());
     }
     let mut lines = vec![say("commit-blocked", &[("count", &out.len())])];
-    lines.extend(out.iter().take(SAID).map(|f| format!("  {f}")));
+    lines.extend(
+        out.iter()
+            .take(SAID)
+            .map(|f| format!("  {}", crate::quick::clean(f))),
+    );
     if out.len() > SAID {
         let more = say("oneshot-problems-more", &[("count", &(out.len() - SAID))]);
         lines.push(format!("  {more}"));

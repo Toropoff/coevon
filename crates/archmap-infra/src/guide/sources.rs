@@ -79,7 +79,7 @@ pub(crate) fn remember(map: &mut Value, files: &BTreeSet<String>, source: &Path,
     {
         return;
     }
-    let local = if checkout.join(".git").exists() {
+    let local = if crate::git::enclosing_checkout(checkout).is_some() {
         // Intersect with the original snapshot. Never discover arbitrary new
         // untracked files when someone opens a saved map later.
         let Ok(list) = crate::git::run(
@@ -153,7 +153,7 @@ pub(super) fn discover(
             .is_some_and(|files| files.len() > LIMIT);
     let mut result = Sources::default();
     let mut tracked = BTreeSet::new();
-    if (fluent || ipc) && ws.repo.join(".git").exists() {
+    if (fluent || ipc) && crate::git::enclosing_checkout(&ws.repo).is_some() {
         match crate::git::run(
             &ws.source,
             &[

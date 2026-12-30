@@ -718,6 +718,7 @@ impl App {
                 }
             }
             "drill" => self.pages().graph.drill.changed(),
+            "guardReview" => self.pages().changes.opened(),
             "activity" => crate::pages::activity::refresh(),
             "taskInfo" => crate::pages::tasks::show_info(),
             "chat" => self.pages().chat.changed(),

@@ -81,20 +81,47 @@ pub fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
+#[cfg(windows)]
+fn file_info(
+    file: &fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The file owns the handle for the duration of this call. The API
+    // initializes the entire structure only when it returns nonzero.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() })
+}
+
+/// Identity of the file actually open, even if an editor has since replaced
+/// the path with a new file of the same size and timestamp.
+pub fn handle_identity(file: &fs::File) -> std::io::Result<Option<[u64; 2]>> {
+    #[cfg(windows)]
+    let (volume, index) = {
+        let info = file_info(file)?;
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    };
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    Ok((index != 0).then_some([volume, index]))
+}
+
 pub fn single_link(file: &fs::File) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // The file owns the handle for the duration of this call. The API
-        // initializes the entire structure only when it returns nonzero.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(unsafe { info.assume_init() }.nNumberOfLinks == 1)
+        Ok(file_info(file)?.nNumberOfLinks == 1)
     }
     #[cfg(unix)]
     {

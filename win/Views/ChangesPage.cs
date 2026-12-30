@@ -56,12 +56,22 @@ public sealed partial class ChangesPage : UserControl
         empty.Child = null;
         sub.Text = "";
         sub.Visibility = Visibility.Collapsed;
-        if (d == null) { rows.Clear(); return; }
+        if (d == null)
+        {
+            ++blockedRequest;
+            blocked = null;
+            blockedMap = blockedAsked = null;
+            reasons.Clear();
+            rows.Clear();
+            return;
+        }
         _ = LookForBlocked(d, KeyedStack.Version(d.MapPath, d.Repo, d.Doc.Revision, w, Tr.Current));
         var cards = new List<(string Key, string Version, Func<UIElement> Build)>();
         // First: a file let in now is there for the tool's next edit.
-        if (blocked is { } review && blockedMap == KeyedStack.Version(d.MapPath, d.Repo))
+        if (blocked is { } review && blockedMap == ReviewKey(d))
         {
+            if (review.AuditWarning is { } warning)
+                cards.Add(("audit", KeyedStack.Version(blockedMap, warning), () => Kit.Card(Kit.Tone("warn", warning))));
             if (review.Blocked is { } refused)
                 cards.Add(("blocked", KeyedStack.Version(blockedMap, refused), () => BlockedCard(d, refused)));
             if (review.Widened is { Count: > 0 } allowed)

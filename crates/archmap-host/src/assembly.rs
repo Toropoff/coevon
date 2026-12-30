@@ -114,14 +114,15 @@ fn change_map(
 /// Makes a new project in a folder: Git if it has none, and a map with no steps yet that will hold the plan.
 pub fn new_project(folder: &Path, name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(folder).map_err(|e| say("asm-new-project-s-folder", &[("e", &e)]))?;
-    let map = folder.join("docs/arch-map.json");
-    if map.exists() {
-        return Err(say("asm-folder-already-has-map", &[]));
+    let folder = archmap_infra::activity::resolved(folder)?;
+    let map = map_edit::new_project_map(&folder)?;
+    if !folder
+        .join(".git")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        archmap_infra::git::run(&folder, &["init", "-q"])?;
     }
-    if !folder.join(".git").exists() {
-        archmap_infra::git::run(folder, &["init", "-q"])?;
-    }
-    std::fs::create_dir_all(folder.join("docs")).map_err(|e| e.to_string())?;
     let name = if name.trim().is_empty() {
         folder.file_name().map_or(say("asm-new-project", &[]), |n| {
             n.to_string_lossy().into_owned()
@@ -134,16 +135,10 @@ pub fn new_project(folder: &Path, name: &str) -> Result<PathBuf, String> {
         "summary": say("asm-new-project-put-together", &[]),
         "sources": [], "stages": [], "modules": [], "history": [],
     });
-    let mut file =
-        tempfile::NamedTempFile::new_in(folder.join("docs")).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
-    file.persist_noclobber(&map).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-            say("asm-folder-already-has-map", &[])
-        } else {
-            e.to_string()
-        }
-    })?;
+    map_edit::create_at(
+        &map,
+        &serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?,
+    )?;
     Ok(map)
 }
 
@@ -766,6 +761,46 @@ fn write_order(
 mod tests {
     use super::*;
     use archmap_infra::git;
+
+    #[test]
+    fn a_redirected_docs_folder_never_creates_a_map_in_another_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("selected");
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("docs")).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .current_dir(temp.path())
+                .args(["/d", "/c", "mklink", "/j", r"selected\docs", "elsewhere"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(new_project(&root, "new").is_err());
+        assert!(!outside.join("arch-map.json").exists());
+        assert!(!root.join(".git").exists());
+    }
+
+    #[test]
+    fn a_project_with_a_regular_docs_folder_preserves_existing_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("selected");
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/existing.txt"), "preserve").unwrap();
+        let path = new_project(&dir, "one").unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(new_project(&dir, "two").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docs/existing.txt")).unwrap(),
+            "preserve"
+        );
+    }
 
     fn fixture() -> (tempfile::TempDir, Orders) {
         let temp = tempfile::tempdir().unwrap();

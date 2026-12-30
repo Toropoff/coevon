@@ -30,17 +30,15 @@ pub(super) fn scoped_write(path: &Path, create: bool, data: &[u8]) -> Result<(),
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("输出路径指向链接".into());
     }
+    if create {
+        return map_edit::create_at(&full, data);
+    }
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let mut f = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     f.write_all(data)
         .and_then(|_| f.as_file().sync_all())
         .map_err(|e| e.to_string())?;
-    if create {
-        f.persist_noclobber(full)
-    } else {
-        f.persist(full)
-    }
-    .map_err(|e| e.error.to_string())?;
+    f.persist(full).map_err(|e| e.error.to_string())?;
     Ok(())
 }
 /// Where `path` is, when an agent's task may write there: inside the task's repository (`ARCHMAP_TASK_REPO`), or the
@@ -71,10 +69,11 @@ pub fn init(
     if override_repo.is_some() {
         return Err("init 请用 --map 选择写入位置".into());
     }
-    let mut p = location(path.unwrap_or(Path::new("docs/arch-map.json")))?;
-    if p.is_dir() {
-        p = p.join("docs/arch-map.json")
-    }
+    let p = match path {
+        None => map_edit::new_project_map(Path::new("."))?,
+        Some(folder) if folder.is_dir() => map_edit::new_project_map(folder)?,
+        Some(file) => location(file)?,
+    };
     if p.exists() {
         return Err(format!("{} 已经存在，不覆盖", p.display()));
     }
@@ -89,7 +88,10 @@ pub fn init(
     let v = json!({"schema":2,"project":name,"summary":"","root":root.unwrap_or_else(||".".into()),"version":"","rules":"动手前先读项目的 AGENTS.md / CLAUDE.md","systems":[],"lanes":[{"id":"main","label":"主流程","note":""},{"id":"side","label":"旁路与底座","note":""}],"stages":[],"modules":[],"links":[],"loops":[],"exits":[],"settings_source":[],"retired":{},"history":[]});
     let mut data = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
     data.push(b'\n');
-    scoped_write(&p, true, &data)?;
+    if within_task(&p)? != p {
+        return Err(archmap_infra::i18n::say("map-project-docs-unsafe", &[]));
+    }
+    map_edit::create_at(&p, &data)?;
     println!(
         "已建立 {}。先 scan 和 import，再按 SKILL.md 读代码、填 stages，然后 build。",
         p.display()

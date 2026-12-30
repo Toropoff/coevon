@@ -2,6 +2,12 @@
 //! Codex show when they have finished, and the check before a commit. Every project, hook and setting is disposable;
 //! no editor is started.
 use serde_json::{json, Value};
+#[path = "aftercare/compatibility.rs"]
+mod compatibility;
+#[path = "aftercare/recheck.rs"]
+mod recheck;
+#[path = "aftercare/workspaces.rs"]
+mod workspaces;
 use std::{
     fs,
     io::Write,
@@ -1015,6 +1021,259 @@ fn approval_shop() -> Shop {
 }
 
 #[test]
+fn guard_reads_the_limit_after_the_tool_finishes_its_input() {
+    let shop = approval_shop();
+    let mut child = shop
+        .env(&mut Command::new(env!("CARGO_BIN_EXE_coevon")))
+        .arg("guard")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event = json!({"hook_event_name":"PreToolUse","cwd":shop.repo,"tool_name":"Edit",
+        "tool_input":{"file_path":shop.repo.join("pay.py")}});
+    // A pipe larger than its buffer synchronizes with the reader without a timed sleep.
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&vec![b' '; 1024 * 1024]).unwrap();
+    shop.done(&[
+        "init",
+        "--agents",
+        "--client",
+        "claude,codex",
+        "--allow",
+        "stage:B",
+    ]);
+    input.write_all(event.to_string().as_bytes()).unwrap();
+    drop(input);
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert_eq!(shop.done(&["blocked"])["blocked"]["count"], 1);
+}
+
+#[test]
+fn moving_a_connected_file_never_offers_either_endpoint_as_an_edit() {
+    let shop = approval_shop();
+    let moved = "*** Begin Patch\n*** Update File: fee.py\n*** Move to: elsewhere.py\n@@\n-a\n+b\n*** End Patch";
+    assert_eq!(
+        shop.asks("apply_patch", json!({"command":moved}))
+            .status
+            .code(),
+        Some(2)
+    );
+    let answer = shop.done(&["blocked"]);
+    let from = &answer["blocked"]["connected"][0];
+    assert_eq!(from["file"], "fee.py");
+    assert_eq!(from["ops"], json!(["move"]));
+    assert_eq!(from["canAllow"], false);
+    assert_eq!(answer["blocked"]["other"][0]["ops"], json!(["move"]));
+    assert!(!shop
+        .coevon(&["blocked", "--allow", "fee.py"])
+        .status
+        .success());
+    let twice = "*** Begin Patch\n*** Update File: fee.py\n@@\n-a\n+b\n*** Update File: fee.py\n@@\n-c\n+d\n*** End Patch";
+    assert_eq!(
+        shop.asks("apply_patch", json!({"command":twice}))
+            .status
+            .code(),
+        Some(2)
+    );
+    let after = shop.done(&["blocked", "--allow", "fee.py"]);
+    assert_eq!(after["widened"][0]["attempts"], 1);
+    assert_eq!(after["blocked"]["connected"][0]["ops"], json!(["move"]));
+}
+
+#[test]
+fn approval_only_options_never_clear_the_refusal_log() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    let log = shop.blocked_log();
+    let before = fs::read(&log).unwrap();
+    for args in [
+        &["--reason", "comment"][..],
+        &["--note", "comment"],
+        &["--reason-stdin"],
+        &["--source", "desktop"],
+    ] {
+        let out = shop.coevon(&[&["blocked", "--clear"][..], args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(fs::read(&log).unwrap(), before);
+    }
+}
+
+#[test]
+fn invalid_patch_headers_and_path_aliases_cannot_establish_an_approval() {
+    let shop = approval_shop();
+    for patch in [
+        "*** Update File: fee.py",
+        "*** Begin Patch\n*** Update File: fee.py\n@@\n context\n*** End Patch",
+        "*** Begin Patch\n*** Update File: fee.py\n??\n*** End Patch",
+        "*** Begin Patch\n*** Update File: fee.py\n@@\n-x\n+y\n*** End Patch\nextra",
+    ] {
+        assert_eq!(
+            shop.asks("apply_patch", json!({"command":patch}))
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert!(shop.done(&["blocked"])["blocked"].is_null());
+    assert!(!shop.edits("missing/../fee.py"));
+    assert_eq!(
+        shop.done(&["blocked"])["blocked"]["connected"][0]["canAllow"],
+        false
+    );
+    assert!(!shop
+        .coevon(&["blocked", "--allow", "fee.py"])
+        .status
+        .success());
+}
+
+#[test]
+fn a_selected_file_that_disappears_or_becomes_linked_is_a_real_refusal() {
+    let shop = approval_shop();
+    let pay = shop.repo.join("pay.py");
+    fs::remove_file(&pay).unwrap();
+    assert!(!shop.edits("pay.py"));
+    fs::hard_link(shop.repo.join("login.py"), &pay).unwrap();
+    assert!(!shop.edits("pay.py"));
+    let row = shop.done(&["blocked"])["blocked"]["connected"][0].take();
+    assert_eq!(row["file"], "pay.py");
+    assert_eq!(row["count"], 2);
+    assert_eq!(row["rule"], "unavailable");
+    assert_eq!(row["canAllow"], false);
+    let r = shop.done(&["report", "--json", "--no-open"]);
+    assert!(r["report"]["brief"]
+        .as_str()
+        .unwrap()
+        .contains("Edit unavailable"));
+    assert!(!shop
+        .coevon(&["blocked", "--allow", "pay.py"])
+        .status
+        .success());
+}
+
+#[test]
+fn the_desktop_must_approve_or_clear_the_review_it_actually_saw() {
+    let shop = approval_shop();
+    let map = "docs/arch-map.json";
+    let mut doc: Value = serde_json::from_str(&shop.read(map)).unwrap();
+    doc["stages"].as_array_mut().unwrap().push(json!({
+        "id":"C","name":"Fee","nodes":[{"id":"C1","title":"Fee","code":["fee.py:fee"]}]
+    }));
+    doc["links"] =
+        json!([{"from":"A1","to":"C1","label":"fee"},{"from":"B1","to":"C1","label":"fee"}]);
+    shop.set(map, &doc.to_string());
+    shop.done(LIMIT);
+    assert!(!shop.edits("fee.py"));
+    let review = || shop.done(&["blocked"])["blocked"].take();
+    let offer = |b: &Value| {
+        format!(
+            "--expected={}",
+            b["connected"][0]["expected"].as_str().unwrap()
+        )
+    };
+    let approve = |expected: &str| {
+        shop.coevon(&[
+            "blocked",
+            "--allow=fee.py",
+            "--source=desktop",
+            "--reason",
+            "reviewed",
+            expected,
+        ])
+    };
+    let initial = review();
+    let clear = format!("--expected={}", initial["expected"].as_str().unwrap());
+    assert_eq!(initial["connected"][0]["via"], "Pay");
+    assert!(!shop.edits("login.py"));
+    assert!(!shop
+        .coevon(&["blocked", "--clear", &clear])
+        .status
+        .success());
+    let after = review();
+    assert_eq!(after["count"], 2);
+    // The static link remains, but the person has not seen the new file.
+    shop.set("fee.py", "def fee():\n    return 998\n");
+    assert!(!approve(&offer(&after)).status.success());
+    let pay = review();
+    shop.done(&[
+        "init",
+        "--agents",
+        "--client",
+        "claude,codex",
+        "--allow",
+        "stage:B",
+    ]);
+    assert!(!shop.edits("fee.py"));
+    let login = review();
+    assert_eq!(login["connected"][0]["via"], "Login");
+    assert!(!approve(&offer(&pay)).status.success());
+    assert_eq!(shop.done(&["blocked"])["widenedCount"], 0);
+    let out = approve(&offer(&login));
+    assert!(out.status.success(), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["widened"][0]["via"], "Login");
+    assert_eq!(answer["widened"][0]["source"], "desktop");
+    assert!(!shop.edits("pay.py"));
+    let clear = format!("--expected={}", review()["expected"].as_str().unwrap());
+    let cleared = shop.done(&["blocked", "--clear", &clear]);
+    assert!(cleared["blocked"].is_null());
+    assert_eq!(cleared["widenedCount"], 1);
+}
+
+#[test]
+fn a_legacy_140_receipt_remains_readable_without_claiming_a_unique_limit() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    shop.done(&["blocked", "--allow", "fee.py", "--reason", "original note"]);
+    let path = shop.blocked_log().with_file_name("selection.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old["setup"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| !k.starts_with('/'));
+    fs::write(&path, old.to_string()).unwrap();
+    // The 1.4.0 reader compares this ID and discards any other rows on its next append.
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(path.with_file_name("widened.jsonl")).unwrap()).unwrap();
+    let legacy = json!([old["revision"], old["source"], old["groups"]]);
+    assert_eq!(
+        receipt["limit"],
+        archmap_infra::evidence::digest(legacy.to_string().as_bytes())
+    );
+    fs::remove_file(path.with_file_name("widened.index")).unwrap();
+    let current = shop.done(&["blocked"]);
+    assert_eq!(current["widenedCount"], 1);
+    assert_eq!(current["widened"][0]["reason"], "original note");
+    assert_eq!(current["widened"][0]["legacy"], true);
+    assert!(current["widened"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Older record"));
+    assert!(!shop.edits("tax.py"));
+    let after = shop.done(&["blocked", "--allow", "tax.py"]);
+    assert_eq!(after["widenedCount"], 2);
+    assert_eq!(after["widened"][1]["reason"], "original note");
+    assert_eq!(shop.done(&["blocked", "--clear"])["widenedCount"], 2);
+
+    // A later refusal from a 1.3.2 reset has the same file but a different event.
+    let unrelated = json!({"at":receipt["lastBlockedAt"],"file":"fee.py","op":"edit",
+        "tool":"Edit","rule":"locked","event":"another-run"});
+    fs::write(shop.blocked_log(), format!("{unrelated}\n")).unwrap();
+    for answer in [
+        shop.done(&["blocked"]),
+        shop.done(&["blocked", "--clear"]),
+        shop.done(&["blocked"]),
+    ] {
+        assert_eq!(answer["unrecorded"], json!(["fee.py"]));
+        assert!(!answer.to_string().contains("original note"));
+        assert_eq!(answer["widenedCount"], 1);
+        assert_eq!(answer["widened"][0]["file"], "tax.py");
+    }
+}
+
+#[test]
 fn an_approval_alone_survives_clear_and_reports_the_original_evidence() {
     let shop = approval_shop();
     assert!(!shop.edits("fee.py"));
@@ -1118,6 +1377,7 @@ fn an_approval_alone_survives_clear_and_reports_the_original_evidence() {
     shop.done(LIMIT);
     assert_eq!(shop.done(&["blocked"])["widened"], json!([]));
     assert!(!journal.exists());
+    assert!(!journal.with_file_name("widened.index").exists());
     assert!(!shop.edits("fee.py"));
 }
 
@@ -1236,7 +1496,7 @@ fn an_approval_that_cannot_be_saved_never_widens_the_limit() {
     assert!(shop.edits("pay.py"));
     assert_eq!(
         shop.done(&["blocked"])["blocked"]["connected"][0]["canAllow"],
-        true
+        false
     );
     assert!(!shop
         .coevon(&["blocked", "--allow", "fee.py"])
@@ -1254,6 +1514,135 @@ fn an_approval_that_cannot_be_saved_never_widens_the_limit() {
     assert_eq!(fs::read(&journal).unwrap(), b"{unfinished");
     assert!(!shop.edits("fee.py"));
     assert_eq!(shop.done(&["blocked"])["widenedCount"], 0);
+}
+
+#[test]
+fn one_unreadable_journal_never_hides_the_other() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    shop.done(&["blocked", "--allow", "fee.py", "--reason", "accepted fee"]);
+    let log = shop.blocked_log();
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    let review = shop.done(&["blocked"]);
+    assert_eq!(review["blockedUnreadable"], true);
+    assert_eq!(review["widenedCount"], 1);
+    assert!(review["auditWarning"].is_string());
+    let report = shop.coevon(&["report", "--strict", "--json", "--no-open"]);
+    assert!(!report.status.success());
+    let data: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(data["report"]["widenedCount"], 1);
+    assert_eq!(data["report"]["blockedUnreadable"], true);
+    fs::remove_dir(&log).unwrap();
+    assert!(!shop.edits("tax.py"));
+    let index = log.with_file_name("widened.index");
+    fs::write(&index, r#"["PRIVATE"]"#).unwrap();
+    let review = shop.done(&["blocked"]);
+    assert_eq!(review["auditIncomplete"], true);
+    assert_eq!(review["widenedCount"], 1);
+    assert_eq!(review["blocked"]["count"], 1);
+    let rejected = shop.coevon(&["blocked", "--allow", "tax.py"]);
+    assert!(!rejected.status.success());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("PRIVATE"));
+    assert_eq!(fs::read_to_string(&index).unwrap(), r#"["PRIVATE"]"#);
+}
+
+#[test]
+fn a_damaged_approval_journal_preserves_evidence_and_never_echoes_bad_rows() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    shop.done(&["blocked", "--allow", "fee.py", "--reason", "reviewed fee"]);
+    assert!(!shop.edits("tax.py"));
+    let journal = shop.blocked_log().with_file_name("widened.jsonl");
+    let row = fs::read(&journal).unwrap();
+    let mut bad = row.clone();
+    bad.extend_from_slice(b"{\"source\":\"PRIVATE-BAD-ROW\"}\n\xff\n");
+    bad.extend_from_slice(&row);
+    fs::write(&journal, &bad).unwrap();
+    let answer = shop.done(&["blocked"]);
+    assert_eq!(answer["widenedCount"], 1);
+    assert_eq!(answer["widened"][0]["reason"], "reviewed fee");
+    assert_eq!(answer["auditIncomplete"], true);
+    assert_eq!(answer["blocked"]["connected"][0]["canAllow"], false);
+    assert!(!answer.to_string().contains("PRIVATE-BAD-ROW"));
+    let out = shop.coevon(&["blocked", "--allow", "tax.py"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read(&journal).unwrap(), bad);
+    let report = shop.coevon(&["report", "--strict", "--json", "--no-open"]);
+    assert!(!report.status.success());
+    let data: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let r = &data["report"];
+    assert_eq!(r["verdict"], "stop");
+    assert_eq!(r["widenedCount"], 1);
+    assert_eq!(r["blocked"]["count"], 1);
+    assert!(r["brief"].as_str().unwrap().contains("widened.jsonl"));
+    let message = shop.stop().unwrap();
+    assert!(message.contains("widened.jsonl"), "{message}");
+    assert!(!message.contains("PRIVATE-BAD-ROW") && !message.contains("reviewed fee"));
+    assert_eq!(shop.stop(), None);
+    let answer = shop.done(&["blocked", "--clear"]);
+    assert!(answer["blocked"].is_null());
+    assert_eq!(answer["auditIncomplete"], true);
+    fs::write(&journal, row).unwrap();
+    assert!(!shop.edits("tax.py"));
+    assert_eq!(
+        shop.done(&["blocked", "--allow", "tax.py"])["widenedCount"],
+        2
+    );
+}
+
+#[test]
+fn missing_or_changed_approval_never_silently_certifies_the_work() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    shop.done(&["blocked", "--allow", "fee.py", "--reason", "checked"]);
+    let journal = shop.blocked_log().with_file_name("widened.jsonl");
+    let row = fs::read_to_string(&journal).unwrap();
+    fs::remove_file(&journal).unwrap();
+    let r = shop.done(&["report", "--json", "--no-open"])["report"].take();
+    assert_eq!(r["verdict"], "stop");
+    assert_eq!(r["unrecorded"], json!(["fee.py"]));
+    assert_eq!(r["widenedCount"], 0);
+    assert!(
+        shop.edits("fee.py"),
+        "approval history is never a second source of permission"
+    );
+    assert!(!shop.edits("tax.py"));
+    assert!(!shop
+        .coevon(&["blocked", "--allow", "tax.py"])
+        .status
+        .success());
+    fs::write(&journal, row.replace("checked", "different")).unwrap();
+    let data = shop.done(&["blocked"]);
+    assert_eq!(data["auditIncomplete"], true);
+    assert_eq!(data["widenedCount"], 0);
+    assert!(!data.to_string().contains("different"));
+    shop.done(LIMIT);
+    assert!(!journal.exists());
+    assert!(!shop.edits("fee.py"));
+}
+
+#[test]
+fn identical_legacy_reselection_does_not_inherit_another_approval_reason() {
+    let shop = approval_shop();
+    assert!(!shop.edits("fee.py"));
+    shop.done(&["blocked", "--allow", "fee.py", "--reason", "another run"]);
+    let path = shop.blocked_log().with_file_name("selection.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Old releases could select the same features and file again, without touching the new journal.
+    old["setup"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| !k.starts_with('/'));
+    fs::write(&path, old.to_string()).unwrap();
+    let review = shop.done(&["blocked"]);
+    assert_eq!(review["widenedCount"], 0);
+    assert_eq!(review["unrecorded"], json!(["fee.py"]));
+    assert!(!review.to_string().contains("another run"));
+    assert!(!shop.edits("tax.py"));
+    let answer = shop.done(&["blocked", "--allow", "tax.py"]);
+    assert_eq!(answer["widenedCount"], 1);
+    assert_eq!(answer["unrecordedCount"], 1);
 }
 
 #[test]
@@ -1292,6 +1681,16 @@ fn old_added_files_remain_allowed_without_inventing_receipts() {
     assert!(old.get("widened").is_none());
     fs::write(&path, old.to_string()).unwrap();
     assert!(shop.edits("fee.py"));
+    let clean = shop.done(&["report", "--json", "--no-open"]);
+    assert_eq!(clean["report"]["unrecorded"], json!(["fee.py"]));
+    assert_eq!(clean["report"]["widenedCount"], 0);
+    assert_eq!(clean["report"]["verdict"], "look");
+    let message = shop.stop().unwrap();
+    assert!(
+        message.contains("without a matching approval record: 1") && !message.contains("fee.py"),
+        "{message}"
+    );
+    assert_eq!(shop.stop(), None);
     assert!(!shop.edits("tax.py"));
     let answer = shop.done(&[
         "blocked",

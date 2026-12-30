@@ -52,12 +52,38 @@ pub(super) struct Scan {
     pub changes: Changes,
     pub checkout_problem: Option<String>,
     pub task_problem: Option<String>,
+    metadata: Vec<PathBuf>,
+}
+
+/// Resolve a linked worktree's real index directory off the UI thread. Opening
+/// its .git pointer as a watched directory would silently lose staged-only edits.
+#[cfg(any(windows, test))]
+fn metadata_dir(project: &Path) -> Option<PathBuf> {
+    use archmap_infra::git;
+    let checkout = git::enclosing_checkout(project)?;
+    let dot_git = checkout.join(".git");
+    if dot_git.is_dir() {
+        return (checkout != project).then_some(dot_git);
+    }
+    // If this fails, passing the non-directory marker selects the timed fallback.
+    let actual = git::text(project, &["rev-parse", "--absolute-git-dir"])
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && !project.starts_with(p) && p.join("HEAD").is_file());
+    Some(actual.unwrap_or(dot_git))
 }
 
 /// The Changes page depends only on the open checkout. A task may be
 /// removed mid-scan, so keep successes and retry incomplete scans.
 pub(super) fn scan(places: &Places) -> Scan {
     let mut out = Scan::default();
+    #[cfg(windows)]
+    {
+        out.metadata = std::iter::once(&places.repo)
+            .chain(places.tasks.iter().map(|(dir, _)| dir))
+            .filter_map(|dir| metadata_dir(dir))
+            .collect();
+    }
     let mut add = |kind: &'static str, ranges: changes::Ranges| {
         for (file, list) in ranges {
             out.changes
@@ -67,7 +93,9 @@ pub(super) fn scan(places: &Places) -> Scan {
         }
     };
     match places.repo.join(".git").try_exists() {
-        Ok(false) if places.repo.is_dir() => {} // A plain folder is supported too.
+        Ok(false)
+            if places.repo.is_dir()
+                && archmap_infra::git::enclosing_checkout(&places.repo).is_none() => {} // A plain folder is supported too.
         Ok(_) => match changes::try_uncommitted(&places.repo) {
             Ok(lines) => add("work", lines),
             Err(error) => out.checkout_problem = Some(error),
@@ -125,12 +153,13 @@ impl Watch {
             self.task_problem = None;
             self.asked = None;
             self.took = Duration::ZERO;
-            self.follow(&places, wake);
+            self.follow(&places, &[], wake);
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok((result, took)) => {
                     self.pending = None;
+                    self.follow(&places, &result.metadata, wake);
                     self.took = took;
                     self.problem = result.checkout_problem;
                     self.task_problem = result.task_problem;
@@ -148,8 +177,7 @@ impl Watch {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let blind = self.folders.iter().any(|(_, w)| w.is_none());
-        let wanted = self.changed.load(Ordering::Acquire) || blind;
+        let wanted = self.changed.load(Ordering::Acquire) || self.blind();
         let due = self
             .asked
             .as_ref()
@@ -187,28 +215,38 @@ impl Watch {
     }
 
     /// Watches the checkout and each running task's worktree, and stops watching what is no longer among them.
-    fn follow(&mut self, places: &Places, wake: &crate::wake::Wake) {
-        let mut wanted: Vec<&PathBuf> = vec![&places.repo];
-        wanted.extend(places.tasks.iter().map(|(worktree, _)| worktree));
-        self.folders.retain(|(dir, _)| wanted.contains(&dir));
+    fn follow(&mut self, places: &Places, metadata: &[PathBuf], wake: &crate::wake::Wake) {
+        let mut wanted = vec![places.repo.clone()];
+        wanted.extend(places.tasks.iter().map(|(worktree, _)| worktree.clone()));
+        wanted.extend_from_slice(metadata);
+        self.folders.retain(|(dir, _)| wanted.contains(dir));
         for dir in wanted {
-            if self.folders.iter().any(|(d, _)| d == dir) {
+            if self.folders.iter().any(|(d, _)| *d == dir) {
                 continue;
             }
             let (flag, wake) = (self.changed.clone(), wake.clone());
-            let watch = TreeWatch::start(dir, move || {
+            let watch = TreeWatch::start(&dir, move || {
                 flag.store(true, Ordering::Release);
                 wake.now();
             });
-            self.folders.push((dir.clone(), watch));
+            // Cover a change between reading the index and registering its watch.
+            if metadata.contains(&dir) {
+                self.changed.store(true, Ordering::Release);
+            }
+            self.folders.push((dir, watch));
         }
+    }
+
+    fn blind(&self) -> bool {
+        self.folders
+            .iter()
+            .any(|(_, watch)| watch.as_ref().is_none_or(|w| !w.running()))
     }
 
     /// When to look again: soon after something changed (no sooner than the last look allows), or every few seconds
     /// for a folder that cannot be watched. Nothing while all is quiet.
     pub fn next_tick(&self) -> Option<Duration> {
-        let wanted =
-            self.changed.load(Ordering::Acquire) || self.folders.iter().any(|(_, w)| w.is_none());
+        let wanted = self.changed.load(Ordering::Acquire) || self.blind();
         match (&self.asked, &self.pending) {
             (Some((at, _)), None) if wanted => Some(self.every().saturating_sub(at.elapsed())),
             _ => None,
@@ -219,6 +257,40 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watches_the_index_for_a_package_and_for_a_linked_checkout() {
+        use archmap_infra::git;
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let linked = temp.path().join("other");
+        std::fs::create_dir_all(main.join("package")).unwrap();
+        let run = |args: &[&str]| git::run(&main, args).unwrap();
+        run(&["init", "-q"]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ]);
+        run(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ]);
+        assert!(metadata_dir(&main).is_none());
+        assert_eq!(metadata_dir(&main.join("package")), Some(main.join(".git")));
+        let actual = metadata_dir(&linked).unwrap();
+        assert!(actual.is_dir() && actual.join("index").is_file());
+        assert_ne!(actual, main.join(".git"));
+    }
 
     #[test]
     fn switching_checkouts_discards_cached_and_late_results_even_without_tasks() {

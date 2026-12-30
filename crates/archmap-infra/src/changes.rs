@@ -43,11 +43,35 @@ pub struct CheckoutStatus {
     missing_adds: BTreeSet<String>,
 }
 
+impl CheckoutStatus {
+    // Porcelain v2 reports the HEAD it compared with the index and worktree.
+    // A clean checkout says nothing about a different (or unborn) base.
+    fn clean_against(&self, base: &str) -> bool {
+        self.dirty == 0
+            && self
+                .head
+                .as_deref()
+                .is_some_and(|head| base == "HEAD" || base == head)
+    }
+}
+
 pub fn checkout_status(repo: &Path) -> Result<CheckoutStatus, String> {
+    checkout_status_in(repo, ".")
+}
+
+fn checkout_status_in(repo: &Path, folder: &str) -> Result<CheckoutStatus, String> {
+    // Porcelain v2 uses checkout-relative paths even with a directory
+    // pathspec. Strip exactly Git's package prefix, including its final slash.
+    let prefix = if repo.join(".git").exists() {
+        String::new()
+    } else {
+        crate::git::text(repo, &["rev-parse", "--show-prefix"])?
+    };
     let raw = crate::git::run(
         repo,
         &[
             "--no-optional-locks",
+            "--literal-pathspecs",
             "status",
             "--ignore-submodules=none",
             "--porcelain=v2",
@@ -56,12 +80,19 @@ pub fn checkout_status(repo: &Path) -> Result<CheckoutStatus, String> {
             "--no-renames",
             "--untracked-files=all",
             "-z",
+            "--",
+            folder,
         ],
     )?;
     let raw = std::str::from_utf8(&raw).map_err(|_| "git status: non UTF-8 path")?;
     let mut status = CheckoutStatus::default();
     let mut deleted = std::collections::HashSet::new();
     let invalid = "git status: invalid porcelain record";
+    fn local<'a>(name: &'a str, prefix: &str) -> Result<&'a str, &'static str> {
+        name.strip_prefix(prefix)
+            .filter(|s| !s.is_empty())
+            .ok_or("git status: unexpected path")
+    }
     for row in raw.split_terminator('\0') {
         if let Some(head) = row.strip_prefix("# branch.oid ") {
             status.head = (head != "(initial)").then(|| head.to_owned());
@@ -70,14 +101,14 @@ pub fn checkout_status(repo: &Path) -> Result<CheckoutStatus, String> {
         } else if row.starts_with("# ") {
             continue;
         } else if let Some(path) = row.strip_prefix("? ") {
-            status.untracked.push(path.to_owned());
+            status.untracked.push(local(path, &prefix)?.to_owned());
         } else if row.starts_with("1 ") {
             // 1 XY sub mH mI mW hH hI path. Never split the path on spaces.
             let mut fields = row.splitn(9, ' ');
             let xy = fields.nth(1).ok_or(invalid)?.as_bytes();
             let mode = fields.nth(2).ok_or(invalid)?;
             let object = fields.nth(2).ok_or(invalid)?;
-            let path = fields.next().ok_or(invalid)?;
+            let path = local(fields.next().ok_or(invalid)?, &prefix)?;
             match xy {
                 [b'D', b'.'] => {
                     deleted.insert(path);
@@ -96,7 +127,7 @@ pub fn checkout_status(repo: &Path) -> Result<CheckoutStatus, String> {
             status.dirty += 1;
         } else if row.starts_with("u ") {
             // An unresolved merge has several indexed versions.
-            let path = row.splitn(11, ' ').nth(10).ok_or(invalid)?;
+            let path = local(row.splitn(11, ' ').nth(10).ok_or(invalid)?, &prefix)?;
             status
                 .split
                 .insert(path.to_owned(), crate::evidence::digest(row.as_bytes()));
@@ -191,15 +222,17 @@ pub fn diff_ranges(diff: &str) -> Ranges {
     out
 }
 
-fn read_diff(dir: &Path, revisions: &[&str]) -> Result<ChangeSet, String> {
+fn read_diff(dir: &Path, revisions: &[&str], folder: &str) -> Result<ChangeSet, String> {
     let mut args = vec![
         "-c",
         "core.quotePath=false",
         "--no-optional-locks",
+        "--literal-pathspecs",
         "diff",
         "--ignore-submodules=none",
         "--submodule=short",
         "--patch-with-raw",
+        "--relative",
         "--no-renames",
         "-z",
         "-U0",
@@ -212,7 +245,7 @@ fn read_diff(dir: &Path, revisions: &[&str]) -> Result<ChangeSet, String> {
         "--end-of-options",
     ];
     args.extend_from_slice(revisions);
-    args.push("--");
+    args.extend(["--", folder]);
     let raw = crate::git::run(dir, &args)?;
     parse_diff(&raw)
 }
@@ -344,7 +377,7 @@ fn gitlink_digest(repo: &Path, entry: &RawChange<'_>) -> Result<String, String> 
 // Compare working bytes even before the first commit. --cached omits
 // intent-to-add files; ls-files includes them even after they were removed.
 // Ask Git for its empty tree ID without writing an object or assuming SHA-1.
-fn working_raw(repo: &Path, base: &str) -> Result<Vec<u8>, String> {
+fn working_raw(repo: &Path, base: &str, folder: &str) -> Result<Vec<u8>, String> {
     use crate::git;
     let empty;
     let base = if base.is_empty() {
@@ -357,9 +390,11 @@ fn working_raw(repo: &Path, base: &str) -> Result<Vec<u8>, String> {
         repo,
         &[
             "--no-optional-locks",
+            "--literal-pathspecs",
             "diff",
             "--ignore-submodules=none",
             "--raw",
+            "--relative",
             "--no-abbrev",
             "--no-color",
             "--no-renames",
@@ -368,6 +403,7 @@ fn working_raw(repo: &Path, base: &str) -> Result<Vec<u8>, String> {
             "--end-of-options",
             base,
             "--",
+            folder,
         ],
     )
 }
@@ -375,10 +411,48 @@ fn working_raw(repo: &Path, base: &str) -> Result<Vec<u8>, String> {
 /// Every file that differs from a commit, new files too. Read paths and
 /// modes without asking Git to render a patch.
 pub fn working_digests(repo: &Path, base: &str) -> Result<BTreeMap<String, String>, String> {
+    working_digests_in(repo, base, ".")
+}
+
+/// Keep checkout-relative keys for saved Stop state, but never read or hash
+/// files in sibling projects. A folder is a literal Git path, not a glob.
+pub fn working_digests_in(
+    repo: &Path,
+    base: &str,
+    folder: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let folder = if folder.is_empty() { "." } else { folder };
+    collect_digests(repo, base, folder, checkout_status_in(repo, folder)?)
+}
+
+/// Keep the Stop baseline and the files in the same status observation. A
+/// clean checkout needs neither a separate rev-parse nor a second diff.
+pub fn current_digests_in(
+    repo: &Path,
+    folder: &str,
+) -> Result<(String, BTreeMap<String, String>), String> {
+    let folder = if folder.is_empty() { "." } else { folder };
+    let status = checkout_status_in(repo, folder)?;
+    let head = status
+        .head
+        .clone()
+        .ok_or_else(|| crate::i18n::say("report-no-first-commit", &[]))?;
+    let files = collect_digests(repo, &head, folder, status)?;
+    Ok((head, files))
+}
+
+fn collect_digests(
+    repo: &Path,
+    base: &str,
+    folder: &str,
+    status: CheckoutStatus,
+) -> Result<BTreeMap<String, String>, String> {
     use crate::{evidence, git};
     use std::fs;
-    let tracked = working_raw(repo, base)?;
-    let status = checkout_status(repo)?;
+    if status.clean_against(base) {
+        return Ok(BTreeMap::new());
+    }
+    let tracked = working_raw(repo, base, folder)?;
     let content = |name: &str, mode: Option<&str>| -> Result<String, String> {
         let path = repo.join(name);
         match fs::symlink_metadata(&path) {
@@ -436,20 +510,32 @@ pub fn working_digests(repo: &Path, base: &str) -> Result<BTreeMap<String, Strin
 
 /// Lines changed in a checkout since a commit.
 pub fn diff(dir: &Path, base: &str) -> Ranges {
-    read_diff(dir, &[base]).map(|d| d.lines).unwrap_or_default()
+    read_diff(dir, &[base], ".")
+        .map(|d| d.lines)
+        .unwrap_or_default()
 }
 
 /// Lines a range of commits changed (what a pull brought in), as they are in the later commit.
 pub fn between(dir: &Path, from: &str, to: &str) -> Ranges {
-    read_diff(dir, &[from, to])
+    read_diff(dir, &[from, to], ".")
         .map(|d| d.lines)
         .unwrap_or_default()
 }
 
 /// Compare both file status and hunks to the same revision, plus untracked files.
 pub fn working_since(repo: &Path, base: &str) -> Result<ChangeSet, String> {
-    let mut out = read_diff(repo, &[base])?;
-    let status = checkout_status(repo)?;
+    working_since_in(repo, base, ".")
+}
+
+/// Limit status and patches at the Git boundary. Filtering a checkout-wide
+/// diff afterwards would still let an unreadable sibling break the report.
+pub fn working_since_in(repo: &Path, base: &str, folder: &str) -> Result<ChangeSet, String> {
+    let folder = if folder.is_empty() { "." } else { folder };
+    let status = checkout_status_in(repo, folder)?;
+    if status.clean_against(base) {
+        return Ok(ChangeSet::default());
+    }
+    let mut out = read_diff(repo, &[base], folder)?;
     for file in status.untracked {
         out.files
             .entry(file.clone())
@@ -475,7 +561,7 @@ pub fn working_since(repo: &Path, base: &str) -> Result<ChangeSet, String> {
 
 fn unborn_files(repo: &Path) -> Result<Ranges, String> {
     let mut lines = Ranges::new();
-    for change in raw_changes(&working_raw(repo, "")?)? {
+    for change in raw_changes(&working_raw(repo, "", ".")?)? {
         let range = if change.mode == "160000" {
             FILE_ONLY
         } else {
@@ -715,6 +801,107 @@ pub fn by_step(
 mod tests {
     use super::*;
     use crate::facts::End;
+
+    #[test]
+    fn clean_status_only_covers_its_own_head_and_the_selected_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap();
+        let git = |args: &[&str]| crate::git::run(&repo, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        let folder = "pkg[0]";
+        let path = "pkg[0]/pay.py";
+        std::fs::create_dir(repo.join(folder)).unwrap();
+        assert!(current_digests_in(&repo, folder).is_err());
+        let commit = |text: &str| {
+            std::fs::write(repo.join(path), text).unwrap();
+            git(&["add", "-A"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                text,
+            ]);
+            crate::git::text(&repo, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let first = commit("one");
+        let second = commit("two");
+        std::fs::write(repo.join("unrelated.txt"), "outside").unwrap();
+        let (head, clean) = current_digests_in(&repo, folder).unwrap();
+        assert_eq!(head, second);
+        assert!(clean.is_empty());
+        assert!(working_since_in(&repo, &head, folder)
+            .unwrap()
+            .files
+            .is_empty());
+        assert!(working_since_in(&repo, "not-a-revision", folder).is_err());
+        assert_eq!(
+            working_since_in(&repo, &first, folder).unwrap().files[path],
+            "changed"
+        );
+        let since = working_digests_in(&repo, &first, folder).unwrap();
+        assert_eq!(since.len(), 1);
+        assert_eq!(since[path], crate::evidence::digest(b"two"));
+        std::fs::write(repo.join(path), "third").unwrap();
+        let (observed, dirty) = current_digests_in(&repo, folder).unwrap();
+        assert_eq!(observed, second);
+        assert_eq!(dirty[path], crate::evidence::digest(b"third"));
+    }
+
+    #[test]
+    fn package_status_hunks_and_fingerprints_agree_even_for_index_only_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap();
+        let pkg = repo.join("packages/购物 cart");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let git = |args: &[&str]| crate::git::run(&repo, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        std::fs::write(pkg.join("index.py"), "base\n").unwrap();
+        std::fs::write(pkg.join("work.py"), "top\nbase\n").unwrap();
+        std::fs::write(repo.join("work.py"), "other project\n").unwrap();
+        git(&["add", "-A"]);
+        let unborn = try_uncommitted(&pkg).unwrap();
+        assert_eq!(unborn.len(), 2, "{unborn:?}");
+        assert!(unborn.contains_key("index.py"));
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        std::fs::write(pkg.join("index.py"), "staged\n").unwrap();
+        git(&["add", "-A"]);
+        std::fs::write(pkg.join("index.py"), "base\n").unwrap();
+        std::fs::write(pkg.join("work.py"), "top\nchanged\n").unwrap();
+        std::fs::write(pkg.join("new file.py"), "new\n").unwrap();
+        std::fs::write(repo.join("work.py"), "outside\n").unwrap();
+        std::fs::write(repo.join("other.txt"), "outside\n").unwrap();
+        assert_eq!(checkout_status(&repo).unwrap().dirty, 5);
+        assert_eq!(checkout_status(&pkg).unwrap().dirty, 3);
+        let changed = working_since(&pkg, "HEAD").unwrap();
+        assert_eq!(changed.files.len(), 3);
+        assert_eq!(changed.lines["work.py"], [(2, 2)]);
+        assert_eq!(changed.lines["index.py"], [FILE_ONLY]);
+        assert!(changed.split_index.contains("index.py"));
+        assert_eq!(changed.files["new file.py"], "new");
+        let digests = working_digests(&pkg, "HEAD").unwrap();
+        assert_eq!(
+            digests.keys().collect::<Vec<_>>(),
+            changed.files.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            digests["work.py"],
+            crate::evidence::digest(b"top\nchanged\n")
+        );
+    }
 
     #[test]
     fn diverging_index_entries_keep_literal_paths_and_do_not_invent_working_hunks() {

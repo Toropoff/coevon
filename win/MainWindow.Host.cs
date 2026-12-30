@@ -165,6 +165,7 @@ public sealed partial class MainWindow
                 ShowDecisions();
                 break;
             case "workspace": ShowWorkspace(); break;
+            case "guardReview": if (view == "changes") changes.Opened(); break;
             case "extensions": ApplyExtensions(); break;
             case "team": team.Refresh(); break;
             case "repoGroup": RepoGroupChanged(); break;

@@ -294,6 +294,17 @@ fn open_on(
         None => plan(ws, &place, flags.refresh),
     };
     let plan = plan(&ws);
+    // A package's guard is keyed by the project passed to init --agents, which can
+    // differ from both the enclosing Git checkout and the code root being reported.
+    let binding = match (&ask, &plan) {
+        (Ask::Report(_), Ok(Plan::Repository(map))) => {
+            let owner = Workspace::map_folder(map)?;
+            known.and(repo).or_else(|| {
+                (owner == ws.source || !inside(owner, &ws.repo)).then_some(ws.source.as_path())
+            })
+        }
+        _ => None,
+    };
     let topic = match &ask {
         Ask::Map => Topic::Map,
         Ask::Trace(request) => Topic::Trace(trace::symptom(request.text.as_deref())?),
@@ -301,10 +312,14 @@ fn open_on(
             let change = report::Change::read(request, &ws)?;
             // Neither a refused edit nor the decision to allow it changes the working tree.
             let guard_activity = || match &plan {
-                Ok(Plan::Repository(map)) => {
-                    with_map(map, &ws, &place, |view| change.has_guard_activity(view))
-                        .unwrap_or(false)
-                }
+                Ok(Plan::Repository(map)) => with_map(map, &ws, &place, binding, |view| {
+                    change.has_guard_activity(view)
+                })
+                .unwrap_or(false),
+                Ok(Plan::Kept) => with_map(&place.map, &ws, &place, Some(&ws.repo), |view| {
+                    change.has_guard_activity(view)
+                })
+                .unwrap_or(false),
                 _ => false,
             };
             if change.is_empty() && !change.has_test() && !guard_activity() {
@@ -350,11 +365,11 @@ fn open_on(
             if flags.refresh {
                 eprintln!("{}", say("oneshot-repo-map-not-redrawn", &[]));
             }
-            work.existing(&map, false)
+            work.existing(&map, binding)
         }
         Plan::Kept => {
             eprintln!("{}", say("oneshot-using-kept-map", &[]));
-            work.existing(&place.map, true)
+            work.existing(&place.map, Some(&ws.repo))
         }
         Plan::Draw(drawing) => work.draw(drawing),
     };
@@ -424,19 +439,39 @@ fn open_on(
     }
 }
 
-/// Read the saved guard and its records before a test can change the checkout.
+/// Match the guard's project directory and the map's code root, even when the
+/// Git checkout contains several packages. Use this same binding on the fast
+/// path for an empty diff and when building the page.
+fn project_for_map(
+    map: &Path,
+    doc: &MapDocument,
+    ws: &Workspace,
+    binding: Option<&Path>,
+) -> Option<(Workspace, bool)> {
+    let folder = Workspace::map_folder(map).ok()?;
+    // A copied map must never reach back into its old checkout.
+    let named = doc.extra.get("repo").and_then(Value::as_str).is_some();
+    let requested =
+        binding.or_else(|| (named || !inside(folder, &ws.repo)).then_some(ws.repo.as_path()));
+    let project = Workspace::bind(map, doc, requested).ok()?;
+    (inside(&project.repo, &ws.repo) && inside(&project.source, &project.repo))
+        .then_some((project, requested.is_some()))
+}
+
 fn with_map<T>(
     map: &Path,
     ws: &Workspace,
     place: &Place,
+    binding: Option<&Path>,
     read: impl FnOnce(&super::quick::View) -> T,
 ) -> Option<T> {
     let bytes = fs::read(map).ok()?;
     let doc = serde_json::from_slice::<MapDocument>(&bytes).ok()?;
+    let (project, _) = project_for_map(map, &doc, ws, binding)?;
     let view = super::quick::View {
         path: map,
         bytes: &bytes,
-        ws,
+        ws: &project,
         doc: &doc,
         activity_root: place.activity.as_deref(),
     };
@@ -599,7 +634,7 @@ impl Work<'_> {
     /// The map that was there, with the functions read now. Its code is the folder's: a kept map is bound to the
     /// folder mapped, and so is a repository's own map that names the checkout it was drawn in (another clone, or one
     /// gone: its root is read in this checkout). The code is read only inside the folder's checkout.
-    fn existing(&self, map: &Path, kept: bool) -> Result<Done, String> {
+    fn existing(&self, map: &Path, binding: Option<&Path>) -> Result<Done, String> {
         let unreadable = |e: &dyn std::fmt::Display| {
             say(
                 "oneshot-map-unreadable",
@@ -609,17 +644,13 @@ impl Work<'_> {
         let bytes = fs::read(map).map_err(|e| unreadable(&e))?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|e| unreadable(&e))?;
         let doc = MapDocument::deserialize(&raw).map_err(|e| unreadable(&e))?;
-        let names_checkout = doc.extra.get("repo").and_then(Value::as_str).is_some();
-        let requested = (kept || names_checkout).then_some(self.ws.repo.as_path());
-        let bound = Workspace::bind(map, &doc, requested)
-            .ok()
-            .filter(|ws| inside(&ws.source, &self.ws.repo))
-            .and_then(|ws| {
-                Workspace::for_source(&ws.source)
-                    .ok()
-                    .map(|code| (ws, code))
-            });
-        let Some((ws, code)) = bound else {
+        let bound = project_for_map(map, &doc, self.ws, binding).and_then(|(ws, rebind)| {
+            Workspace::for_source(&ws.source)
+                .ok()
+                .filter(|code| code.repo == self.ws.repo)
+                .map(|code| (ws, code, rebind))
+        });
+        let Some((ws, code, rebind_root)) = bound else {
             return self.unbound(map, &doc, raw, &bytes);
         };
         let unread = |problem: &str| {
@@ -657,7 +688,7 @@ impl Work<'_> {
             bytes: &bytes,
             code: index.as_ref().map_or(Code::Unread, Code::Index),
             checked: false,
-            rebind_root: requested.is_some(),
+            rebind_root,
         };
         let mut page = self.page_of(map, &doc, raw, &bound, index.as_ref(), &code)?;
         let changed = match &index {
@@ -680,7 +711,7 @@ impl Work<'_> {
                 bytes: &bytes,
                 code: Code::Unread,
                 checked: false,
-                rebind_root: requested.is_some(),
+                rebind_root,
             };
             let raw = serde_json::from_slice(&bytes).map_err(|e| unreadable(&e))?;
             page = self.page_of(map, &doc, raw, &bound, None, &code)?;
@@ -833,7 +864,15 @@ impl Work<'_> {
                     doc,
                     activity_root: self.place.activity.as_deref(),
                 };
-                let report = report::write(change, &view, self.project, index, &below, self.ws)?;
+                let report = report::write(
+                    change,
+                    &view,
+                    self.project,
+                    index,
+                    &below,
+                    self.ws,
+                    bound.ws,
+                )?;
                 let words = report["brief"].as_str().unwrap_or_default().to_owned();
                 (report, words)
             }
