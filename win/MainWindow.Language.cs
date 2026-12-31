@@ -136,28 +136,6 @@ public sealed partial class MainWindow
         }
     }
 
-    void FitCaptionGap()
-    {
-        if (Tr.Current != "ar" || AppWindow.TitleBar.RightInset == 0)
-        {
-            CaptionFrame.Padding = new Thickness(0);
-            return;
-        }
-        var toggle = FindPart<Button>(AppTitleBar, "PART_PaneToggleButton");
-        if (toggle is not { ActualWidth: > 0 } || !AppTitleBar.IsLoaded) return;
-        // Measure inside the title bar, excluding any space already reserved by its RTL template.
-        // The LTR template leaves its minimum drag column and the right header's margin before the native buttons.
-        var bar = AppTitleBar.TransformToVisual(CaptionFrame).TransformBounds(
-            new Windows.Foundation.Rect(0, 0, AppTitleBar.ActualWidth, AppTitleBar.ActualHeight));
-        var button = toggle.TransformToVisual(CaptionFrame).TransformBounds(
-            new Windows.Foundation.Rect(0, 0, toggle.ActualWidth, toggle.ActualHeight));
-        var minDrag = Application.Current.Resources.TryGetValue("TitleBarMinDragRegionWidth", out var resource) && resource is double width ? width : 48;
-        var wanted = AppWindow.TitleBar.RightInset / Scale + minDrag + 4;
-        var padding = Math.Max(0, Math.Ceiling(wanted - (bar.Right - button.Right)));
-        if (Math.Abs(CaptionFrame.Padding.Right - padding) >= 1)
-            CaptionFrame.Padding = new Thickness(0, 0, padding, 0);
-    }
-
     Grid? searchSlot;
 
     void FitSearch()
