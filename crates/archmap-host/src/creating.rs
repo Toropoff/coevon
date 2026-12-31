@@ -19,6 +19,12 @@ use std::{
 
 type Made = Result<(Value, Option<Index>), String>;
 
+#[derive(serde::Deserialize)]
+pub struct DraftSource {
+    pub map: PathBuf,
+    pub repo: PathBuf,
+}
+
 pub enum Destination {
     New,
     /// The settings key before the empty map is replaced, including its checkout binding.
@@ -30,6 +36,9 @@ pub enum Destination {
         key: PathBuf,
         revision: String,
         repo: PathBuf,
+    },
+    RebuildCopy {
+        source: DraftSource,
     },
 }
 
@@ -64,7 +73,7 @@ pub struct Finished {
 #[derive(Default)]
 pub struct Creating {
     /// The custom map and checkout of the last retryable redraw. A retry never depends on which project is open.
-    pub retry_redraw: Option<(PathBuf, PathBuf)>,
+    pub retry_redraw: Option<(DraftSource, bool)>,
     job: Option<Job>,
     /// Counts the maps asked for, so the window can tell this one from an earlier one.
     pub asked: u64,

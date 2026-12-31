@@ -3643,6 +3643,78 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
 }
 
 #[test]
+fn rebuilding_a_map_opens_a_separate_draft_and_keeps_the_original() {
+    let Some(engine) = engine() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let repo = root.join("shop");
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("app.py"), "def main():\n    return 1\n").unwrap();
+    let original = repo.join("docs/arch-map.json");
+    let manual = json!({"schema":2,"project":"Shop","root":".","history":[],"modules":[],
+        "stages":[{"id":"A","name":"Handwritten title","nodes":[{"id":"A1","title":"Existing step","what":"Handwritten note","code":["app.py:main"]}]}]});
+    fs::write(&original, manual.to_string()).unwrap();
+    let bytes = fs::read(&original).unwrap();
+    let mut host = Host::start_with(&root, &[("COEVON_CBM", &engine)]);
+    host.call("openProject", json!({"map":original,"repo":repo}))
+        .unwrap();
+    assert!(
+        host.call(
+            "draftFromCode",
+            json!({"copyFrom":{"map":original,"repo":root}})
+        )
+        .is_err()
+    );
+    let request = host
+        .call(
+            "draftFromCode",
+            json!({"copyFrom":{"map":original,"repo":repo},"mapLanguage":"ru"}),
+        )
+        .unwrap();
+    host.until("rebuilt copy", |h| {
+        let c = &h.state["creating"];
+        c["asked"] == request["asked"] && c["state"] != "reading"
+    });
+    let c = &host.state["creating"];
+    assert_eq!(c["state"], "done", "{c}");
+    assert_eq!(c["opened"], true);
+    let rebuilt = dunce(Path::new(c["map"].as_str().unwrap()));
+    let output = root.join("state/rebuilt-maps");
+    assert!(rebuilt.starts_with(output));
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    let doc: Value = serde_json::from_slice(&fs::read(&rebuilt).unwrap()).unwrap();
+    assert_eq!(doc["version"], "Черновик");
+    assert_eq!(doc["stages"][0]["nodes"][0]["title"], "main");
+    assert_eq!(host.state["project"]["map"], c["map"]);
+
+    // While a rebuild is in the background, keep showing the selected original.
+    host.call("openProject", json!({"map":original,"repo":repo}))
+        .unwrap();
+    let request = host
+        .call(
+            "draftFromCode",
+            json!({"copyFrom":{"map":original,"repo":repo},"aside":true}),
+        )
+        .unwrap();
+    host.until("rebuilt copy in the background", |h| {
+        let c = &h.state["creating"];
+        c["asked"] == request["asked"] && c["state"] != "reading"
+    });
+    let c = &host.state["creating"];
+    assert_eq!(c["state"], "done", "{c}");
+    assert_eq!(c["opened"], false);
+    let second = dunce(Path::new(c["map"].as_str().unwrap()));
+    assert_ne!(rebuilt.parent(), second.parent());
+    assert_eq!(
+        dunce(Path::new(host.state["project"]["map"].as_str().unwrap())),
+        original
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&second).unwrap()).unwrap();
+    assert_eq!(doc["version"], "Draft");
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+}
+
+#[test]
 fn an_edit_to_an_empty_map_while_drawing_keeps_its_bytes_and_todo() {
     let Some(engine) = engine() else { return };
     let tmp = tempfile::tempdir().unwrap();
