@@ -190,6 +190,8 @@ pub enum Call {
     CreateMap {
         repo: PathBuf,
         map: Option<PathBuf>,
+        #[serde(rename = "mapLanguage")]
+        map_language: Option<String>,
         #[serde(default, rename = "reuseOnly")]
         reuse_only: bool,
         #[serde(default)]
@@ -198,6 +200,8 @@ pub enum Call {
     /// Drafts the open map from its code, when it has no steps yet (a map made before first maps came from the code).
     DraftFromCode {
         retry: Option<u64>,
+        #[serde(rename = "mapLanguage")]
+        map_language: Option<String>,
         #[serde(default)]
         aside: bool,
     },
@@ -728,6 +732,7 @@ impl crate::Session {
             Call::CreateMap {
                 repo,
                 map,
+                map_language,
                 aside,
                 reuse_only,
             } => {
@@ -771,12 +776,16 @@ impl crate::Session {
                         Destination::New,
                     )
                 };
-                let (ws, name, target) = place;
+                let lang = archmap_infra::first_map::map_language(map_language.as_deref())?;
                 return Ok(self
                     .creating
-                    .start(ws, name, target, destination, aside, &self.wake));
+                    .start(place, destination, aside, lang, &self.wake));
             }
-            Call::DraftFromCode { aside, retry } => {
+            Call::DraftFromCode {
+                aside,
+                retry,
+                map_language,
+            } => {
                 if self.creating.busy() {
                     return Err(say("calls-map-being-made-for", &[]));
                 }
@@ -796,17 +805,17 @@ impl crate::Session {
                         .as_ref()
                         .ok_or_else(|| say("panels-open-map-first", &[]))?
                 };
-                let (ws, name, target) = project::maps::redraw_place(p)?;
+                let lang = archmap_infra::first_map::map_language(map_language.as_deref())?;
+                let place = project::maps::redraw_place(p)?;
                 return Ok(self.creating.start(
-                    ws,
-                    name,
-                    target,
+                    place,
                     crate::creating::Destination::RedrawOpen {
                         key: p.key.clone(),
                         revision: p.revision.clone(),
                         repo: p.repo.clone(),
                     },
                     aside,
+                    lang,
                     &self.wake,
                 ));
             }

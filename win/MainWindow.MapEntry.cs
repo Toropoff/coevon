@@ -244,7 +244,9 @@ public sealed partial class MainWindow
                 Host.Message += Heard;
                 try
                 {
-                    var reply = redraw ? await Host.CallAsync("draftFromCode", new { aside = draftAside, retry }) : await Host.CallAsync("createMap", new { repo = source, aside = draftAside });
+                    var reply = redraw
+                        ? await Host.CallAsync("draftFromCode", new { aside = draftAside, retry, mapLanguage })
+                        : await Host.CallAsync("createMap", new { repo = source, aside = draftAside, mapLanguage });
                     // Reopen by checkout, but retry with the folder the person picked.
                     if (reply.TryGetProperty("repo", out var top)) repo = top.GetString() ?? repo;
                     pendingDraftName = null;

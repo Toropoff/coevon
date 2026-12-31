@@ -263,6 +263,7 @@ pub struct WindowState {
     pub requirements: bool,
     pub assembly: Option<String>,
     pub language: String,
+    pub map_language: String,
     /// Tips already seen.
     pub tips: Vec<String>,
 }
@@ -284,6 +285,11 @@ impl WindowState {
             requirements: get("requirements").as_bool().unwrap_or(true),
             assembly: Take::take(get("assembly")),
             language: String::take(get("language")),
+            map_language: get("mapLanguage")
+                .as_str()
+                .and_then(|saved| crate::tr::LANGUAGES.iter().find(|(code, _)| *code == saved))
+                .map_or("en", |(code, _)| *code)
+                .to_owned(),
             tips: Vec::take(get("tips")),
         }
     }
@@ -292,7 +298,8 @@ impl WindowState {
             &window_file(),
             &json!({
                 "w": self.width, "h": self.height, "max": self.maximized, "theme": self.theme, "motion": self.motion,
-                "requirements": self.requirements, "assembly": self.assembly, "language": self.language, "tips": self.tips,
+                "requirements": self.requirements, "assembly": self.assembly, "language": self.language,
+                "mapLanguage": self.map_language, "tips": self.tips,
             }),
         );
     }

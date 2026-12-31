@@ -337,6 +337,8 @@ public sealed partial class MainWindow : Window, IShell
                 if (doc.RootElement.TryGetProperty("motion", out var motion)) Motion.Choice = motion.GetString() ?? "";
                 if (doc.RootElement.TryGetProperty("requirements", out var marks)) requirementMarks = marks.GetBoolean();
                 if (doc.RootElement.TryGetProperty("assembly", out var target) && target.ValueKind == JsonValueKind.String) assemblyTarget = target.GetString();
+                if (doc.RootElement.TryGetProperty("mapLanguage", out var mapLang) && mapLang.ValueKind == JsonValueKind.String &&
+                    mapLang.GetString() is { } code && Tr.Languages.Any(language => language.Code == code)) mapLanguage = code;
             }
             catch { }
         }
@@ -426,7 +428,7 @@ public sealed partial class MainWindow : Window, IShell
             {
                 w = normalWidth, h = normalHeight, max = restoreMaximized,
                 theme = savedTheme, motion = Motion.Choice, requirements = requirementMarks,
-                assembly = assemblyTarget, language = Tr.Choice
+                assembly = assemblyTarget, language = Tr.Choice, mapLanguage
             });
         }
         catch { }

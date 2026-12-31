@@ -14,7 +14,7 @@ impl Words {
             lang: LANGUAGES
                 .iter()
                 .find(|(code, _)| *code == lang)
-                .map_or("zh-CN", |(code, _)| *code),
+                .map_or(super::DEFAULT_LANGUAGE, |(code, _)| *code),
         }
     }
 

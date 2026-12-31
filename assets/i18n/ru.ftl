@@ -273,6 +273,7 @@ menu-motion-system = Как в настройках анимации систе�
 menu-motion-on = Анимация включена
 menu-motion-reduced = Меньше анимации
 menu-language = Язык · Language
+menu-map-language = Язык карты
 menu-language-system = Как в системе
 menu-keys = Сочетания клавиш
 

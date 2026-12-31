@@ -1664,6 +1664,8 @@ fn overview_opens_without_a_reader_and_only_resolves_listed_children() {
     assert_eq!(host.state["creating"]["summary"]["overview"], true);
     let project = &host.state["project"];
     let map = project["map"].clone();
+    let doc: Value = serde_json::from_slice(&fs::read(map.as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(doc["version"], "Draft");
     let revision = project["revision"].clone();
     let folders = project["mapState"]["overview"].as_object().unwrap();
     let id = folders
@@ -3423,7 +3425,7 @@ fn git_subfolder_first_map_reuses_the_scoped_index_and_keeps_its_own_map() {
 }
 
 #[test]
-fn an_english_first_map_is_reviewed_in_its_original_language() {
+fn the_selected_map_language_survives_approval_and_an_interface_language_change() {
     let Some(engine) = engine() else {
         eprintln!("skipped: no code engine on this machine");
         return;
@@ -3435,7 +3437,8 @@ fn an_english_first_map_is_reviewed_in_its_original_language() {
     fs::write(repo.join("app.py"), "def main():\n    return 1\n").unwrap();
     let mut host = Host::start_with(&root, &[("COEVON_CBM", &engine)]);
     host.call("setLanguage", json!({"code": "en"})).unwrap();
-    host.call("createMap", json!({"repo": repo})).unwrap();
+    host.call("createMap", json!({"repo": repo, "mapLanguage": "ru"}))
+        .unwrap();
     host.call("setLanguage", json!({"code": "zh-CN"})).unwrap();
     host.until("draft project", |h| {
         h.state
@@ -3447,10 +3450,10 @@ fn an_english_first_map_is_reviewed_in_its_original_language() {
     let map = read();
     assert_eq!(
         map["summary"],
-        "Draft worked out from the code: 1 stage, 1 step; nobody has reviewed it yet."
+        "Черновик по коду: 1 раздел, 1 шаг. Пока никто его не проверял."
     );
-    assert_eq!(map["version"], "Draft");
-    assert_eq!(map["lanes"][0]["label"], "Main program");
+    assert_eq!(map["version"], "Черновик");
+    assert_eq!(map["lanes"][0]["label"], "Основная программа");
     host.call("reviewDraft", json!({})).unwrap();
     host.until("all reviewed", |h| {
         h.state["project"]["mapState"].get("draft").is_none()
@@ -3458,7 +3461,7 @@ fn an_english_first_map_is_reviewed_in_its_original_language() {
     let map = read();
     assert_eq!(
         map["summary"],
-        "Map worked out from the code: 1 stage, 1 step; reviewed."
+        "Карта по коду: 1 раздел, 1 шаг. Проверка завершена."
     );
     assert_eq!(map["version"], "1");
 }
@@ -3632,7 +3635,7 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
         serde_json::from_slice(&fs::read(host.state["project"]["map"].as_str().unwrap()).unwrap())
             .unwrap();
     assert!(
-        map["summary"].as_str().unwrap().ends_with("已经看过。"),
+        map["summary"].as_str().unwrap().ends_with("; reviewed."),
         "{}",
         map["summary"]
     );

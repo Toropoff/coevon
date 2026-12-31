@@ -271,6 +271,7 @@ menu-motion-system = Utiliser le réglage d'animation du système
 menu-motion-on = Animations activées
 menu-motion-reduced = Réduire les animations
 menu-language = Langue · Language
+menu-map-language = Langue de la carte
 menu-language-system = Utiliser le réglage du système
 menu-keys = Raccourcis clavier
 

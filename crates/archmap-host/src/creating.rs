@@ -78,13 +78,13 @@ impl Creating {
 
     pub fn start(
         &mut self,
-        ws: Workspace,
-        name: String,
-        target: PathBuf,
+        place: (Workspace, String, PathBuf),
         destination: Destination,
         aside: bool,
+        lang: &'static str,
         wake: &Wake,
     ) -> Value {
+        let (ws, name, target) = place;
         let cancel = Arc::new(AtomicBool::new(false));
         let stage = Arc::new(Mutex::new("listing"));
         let (tx, done) = mpsc::channel();
@@ -95,7 +95,6 @@ impl Creating {
             stage.clone(),
             wake.clone(),
         );
-        let lang = archmap_infra::i18n::current();
         std::thread::spawn(move || {
             let report = |now: &'static str| {
                 let mut stage = at.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,11 +233,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, _, wake) = Wake::channel();
         let request = creating.start(
-            Workspace::for_source(dir.path()).unwrap(),
-            "board".into(),
-            dir.path().join("map.json"),
+            (
+                Workspace::for_source(dir.path()).unwrap(),
+                "board".into(),
+                dir.path().join("map.json"),
+            ),
             Destination::New,
             false,
+            first_map::DEFAULT_LANGUAGE,
             &wake,
         );
         let asked = request["asked"].as_u64().unwrap();

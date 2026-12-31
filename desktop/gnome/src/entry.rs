@@ -358,18 +358,19 @@ async fn read(m: &Making, folder: &str, redraw: bool, retry: Option<i64>) -> Mad
     if !a.host.connected() {
         return failed("entry-background-service-isn-t");
     }
+    let map_language = a.choices.borrow().map_language.clone();
     let reply = if redraw {
         a.host
             .call(
                 "draftFromCode",
-                json!({ "aside": m.aside.get(), "retry": retry }),
+                json!({ "aside": m.aside.get(), "retry": retry, "mapLanguage": map_language }),
             )
             .await
     } else {
         a.host
             .call(
                 "createMap",
-                json!({ "repo": folder, "aside": m.aside.get() }),
+                json!({ "repo": folder, "aside": m.aside.get(), "mapLanguage": map_language }),
             )
             .await
     };

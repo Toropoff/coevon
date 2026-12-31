@@ -211,11 +211,12 @@ private enum Made {
         if !host.isConnected { await app.connect() }
         if m.isStopping { return .stopped }
         if !host.isConnected { return .failed("entry-background-service-isn-t") }
+        let mapLanguage = JSON.string(app.choices.mapLanguage)
         let reply: JSON
         do {
             reply = redraw
-                ? try await host.call("draftFromCode", ["aside": .bool(m.isAside), "retry": JSON(retry)])
-                : try await host.call("createMap", ["repo": .string(folder), "aside": .bool(m.isAside)])
+                ? try await host.call("draftFromCode", ["aside": .bool(m.isAside), "retry": JSON(retry), "mapLanguage": mapLanguage])
+                : try await host.call("createMap", ["repo": .string(folder), "aside": .bool(m.isAside), "mapLanguage": mapLanguage])
         } catch { return .failed(error.said, retry: false) }
         let repo = reply["repo"].string ?? folder
         func opened(_ had: Bool) -> Made {
