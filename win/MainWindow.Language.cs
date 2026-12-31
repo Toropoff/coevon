@@ -82,6 +82,7 @@ public sealed partial class MainWindow
         if (Data is { } map)
         {
             flow.SetData(map);
+            modules.SetData(map);
             graph.Relayout();
         }
         changes.Refresh();
