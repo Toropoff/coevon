@@ -25,7 +25,7 @@
 
 <p align="center"><a href="https://rockpunkgod.github.io/coevon/video/coevon-v1.3-en.mp4">▶ Смотреть фильм о Coevon v1.3 (96 с, со звуком)</a></p>
 
-> **🐧 Реальная проверка на ядре Linux:** `[PATCH net v2] docs: networking: ethtool: Fix the C33 PSE substate list` (где Coevon проиндексировал enum-ы UAPI в `include/uapi/linux/ethtool.h` и помог найти расхождение) получил `Reviewed-by` от Köry Maincent и был принят в `netdev/net.git` Якубом Кицинским как коммит **[`5a448d46a7cc`](https://git.kernel.org/netdev/net/c/5a448d46a7cc)** (*пока ещё не в ветке Линуса и не в релизе ядра*). Интерактивные карты без установки: [весь Linux (96 080 файлов)](https://rockpunkgod.github.io/coevon/linux/) · [`net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/) · [`iio-rescale`](https://rockpunkgod.github.io/coevon/linux-iio/).
+> 🐧 В **[коммите `5a448d46a7cc` основной ветки Linux](https://github.com/torvalds/linux/commit/5a448d46a7ccedc553b3fc549eca75f12437d0a7)** описано, как Coevon помог исправить список подсостояний C33 PSE в документации `ethtool`. С помощью Codex мы сравнили список с перечислениями UAPI, которые Coevon проиндексировал в `include/uapi/linux/ethtool.h`. В списке были ссылки на два несуществующих перечисления, а одно было пропущено. Köry Maincent проверил исправление, а Jakub Kicinski включил его в `netdev/net.git`. Теперь `kernel-doc` выводит все восемь перечислений вместо семи. Интерактивные карты без установки: [весь Linux (96 080 файлов)](https://rockpunkgod.github.io/coevon/linux/) · [`net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/) · [`iio-rescale`](https://rockpunkgod.github.io/coevon/linux-iio/).
 
 ---
 

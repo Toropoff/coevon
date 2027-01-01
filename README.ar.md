@@ -25,7 +25,7 @@
 
 <p align="center"><a href="https://rockpunkgod.github.io/coevon/video/coevon-v1.3-en.mp4">▶ شاهد فيلم Coevon v1.3 (96 ثانية، مع الصوت)</a></p>
 
-> **🐧 إثبات عملي على نواة Linux:** رقعة `[PATCH net v2] docs: networking: ethtool: Fix the C33 PSE substate list` (التي فهرس فيها Coevon قيم UAPI في `include/uapi/linux/ethtool.h` لاكتشاف التعارض) حصلت على `Reviewed-by` من Köry Maincent وطُبِّقت في `netdev/net.git` بواسطة Jakub Kicinski كـ commit **[`5a448d46a7cc`](https://git.kernel.org/netdev/net/c/5a448d46a7cc)** (*لم تدخل بعد إلى الشجرة الرئيسية لـ Linus أو إلى إصدار رسمي للنواة*). خرائط تفاعلية دون تثبيت: [Linux الكامل (96,080 ملفًا)](https://rockpunkgod.github.io/coevon/linux/) · [`net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/) · [`iio-rescale`](https://rockpunkgod.github.io/coevon/linux-iio/).
+> 🐧 يوضّح **[التغيير `5a448d46a7cc` في الفرع الرئيسي لنواة Linux](https://github.com/torvalds/linux/commit/5a448d46a7ccedc553b3fc549eca75f12437d0a7)** كيف ساعد Coevon في تصحيح قائمة الحالات الفرعية لـ C33 PSE في توثيق `ethtool`. بمساعدة Codex، قارنّا القائمة بالتعدادات التي فهرسها Coevon في `include/uapi/linux/ethtool.h` ضمن واجهة UAPI. أشارت القائمة إلى تعدادين غير موجودين وأغفلت تعدادًا آخر. راجع Köry Maincent التصحيح ودمجه Jakub Kicinski في `netdev/net.git`. بعد التصحيح، يعرض `kernel-doc` التعدادات الثمانية كلها بدلًا من سبعة. خرائط تفاعلية دون تثبيت: [Linux الكامل (96,080 ملفًا)](https://rockpunkgod.github.io/coevon/linux/) · [`net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/) · [`iio-rescale`](https://rockpunkgod.github.io/coevon/linux-iio/).
 
 ---
 
