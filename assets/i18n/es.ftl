@@ -274,6 +274,7 @@ menu-motion-on = Animaciones activadas
 menu-motion-reduced = Reducir animaciones
 menu-language = Idioma · Language
 menu-map-language = Idioma del mapa
+menu-map-language-auto = Usar el idioma de la interfaz
 menu-language-system = Usar la configuración del sistema
 menu-keys = Atajos de teclado
 

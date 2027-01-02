@@ -1154,9 +1154,9 @@ fn more_menu() -> Vec<Entry> {
     });
     out.push(Entry::More {
         text: tr!("menu-map-language"),
-        items: crate::tr::LANGUAGES
-            .iter()
-            .map(|&(code, name)| {
+        items: std::iter::once(("auto", tr!("menu-map-language-auto")))
+            .chain(crate::tr::LANGUAGES.map(|(code, name)| (code, name.to_owned())))
+            .map(|(code, name)| {
                 kit::item(checked(c.map_language == code), name, move || {
                     let a = app();
                     a.choices.borrow_mut().map_language = code.into();

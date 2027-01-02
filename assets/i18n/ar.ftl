@@ -277,6 +277,7 @@ menu-motion-on = الحركة مفعّلة
 menu-motion-reduced = تقليل الحركة
 menu-language = اللغة · Language
 menu-map-language = لغة الخريطة
+menu-map-language-auto = استخدام لغة الواجهة
 menu-language-system = حسب إعداد النظام
 menu-keys = اختصارات لوحة المفاتيح
 

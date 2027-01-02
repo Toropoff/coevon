@@ -274,6 +274,7 @@ menu-motion-on = Animations on
 menu-motion-reduced = Reduce animations
 menu-language = Language
 menu-map-language = Map language
+menu-map-language-auto = Follow interface language
 menu-language-system = Use system setting
 menu-keys = Keyboard shortcuts
 

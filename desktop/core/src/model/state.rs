@@ -274,7 +274,10 @@ fn window_file() -> PathBuf {
 
 impl WindowState {
     pub fn load() -> Self {
-        let mut f = read(&window_file()).unwrap_or_default();
+        Self::from_settings(read(&window_file()).unwrap_or_default())
+    }
+
+    fn from_settings(mut f: serde_json::Map<String, Value>) -> Self {
         let mut get = |k: &str| f.get_mut(k).map(Value::take).unwrap_or_default();
         WindowState {
             width: get("w").as_i64().unwrap_or(1360).clamp(400, 8000) as i32,
@@ -288,7 +291,7 @@ impl WindowState {
             map_language: get("mapLanguage")
                 .as_str()
                 .and_then(|saved| crate::tr::LANGUAGES.iter().find(|(code, _)| *code == saved))
-                .map_or("en", |(code, _)| *code)
+                .map_or("auto", |(code, _)| *code)
                 .to_owned(),
             tips: Vec::take(get("tips")),
         }
@@ -308,6 +311,18 @@ impl WindowState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_language_follows_the_interface_unless_explicitly_saved() {
+        let saved = |value: Value| {
+            WindowState::from_settings(value.as_object().unwrap().clone()).map_language
+        };
+        assert_eq!(saved(json!({})), "auto");
+        assert_eq!(saved(json!({"mapLanguage": "unknown"})), "auto");
+        for code in ["auto", "en", "zh-CN", "es", "ru", "fr", "ar"] {
+            assert_eq!(saved(json!({"mapLanguage": code})), code);
+        }
+    }
 
     #[test]
     fn navigation_preserves_the_other_windows_selection_and_draft() {

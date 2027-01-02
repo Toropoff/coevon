@@ -273,6 +273,7 @@ menu-motion-on = 开启动效
 menu-motion-reduced = 减少动效
 menu-language = 语言 · Language
 menu-map-language = 地图语言
+menu-map-language-auto = 跟随界面语言
 menu-language-system = 跟随系统
 menu-keys = 键盘快捷键
 

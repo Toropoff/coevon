@@ -1654,7 +1654,9 @@ fn overview_opens_without_a_reader_and_only_resolves_listed_children() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "tree"]);
     let mut host = Host::start_with(&root, &[("COEVON_CBM", &root.join("missing-reader"))]);
+    host.call("setLanguage", json!({"code": "fr"})).unwrap();
     host.call("createMap", json!({"repo": repo})).unwrap();
+    host.call("setLanguage", json!({"code": "en"})).unwrap();
     host.until("overview completed", |h| {
         h.state
             .get("creating")
@@ -1665,7 +1667,7 @@ fn overview_opens_without_a_reader_and_only_resolves_listed_children() {
     let project = &host.state["project"];
     let map = project["map"].clone();
     let doc: Value = serde_json::from_slice(&fs::read(map.as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(doc["version"], "Draft");
+    assert_eq!(doc["version"], "Ébauche");
     let revision = project["revision"].clone();
     let folders = project["mapState"]["overview"].as_object().unwrap();
     let id = folders
@@ -3688,12 +3690,13 @@ fn rebuilding_a_map_opens_a_separate_draft_and_keeps_the_original() {
     assert_eq!(host.state["project"]["map"], c["map"]);
 
     // While a rebuild is in the background, keep showing the selected original.
+    host.call("setLanguage", json!({"code": "es"})).unwrap();
     host.call("openProject", json!({"map":original,"repo":repo}))
         .unwrap();
     let request = host
         .call(
             "draftFromCode",
-            json!({"copyFrom":{"map":original,"repo":repo},"aside":true}),
+            json!({"copyFrom":{"map":original,"repo":repo},"aside":true,"mapLanguage":"auto"}),
         )
         .unwrap();
     host.until("rebuilt copy in the background", |h| {
@@ -3710,7 +3713,7 @@ fn rebuilding_a_map_opens_a_separate_draft_and_keeps_the_original() {
         original
     );
     let doc: Value = serde_json::from_slice(&fs::read(&second).unwrap()).unwrap();
-    assert_eq!(doc["version"], "Draft");
+    assert_eq!(doc["version"], "Borrador");
     assert_eq!(fs::read(&original).unwrap(), bytes);
 }
 
