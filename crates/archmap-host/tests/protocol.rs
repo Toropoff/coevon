@@ -3517,6 +3517,7 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
     git(&["add", "-A"]);
     git(&["commit", "-qm", "base"]);
     let mut host = Host::start_with(&root, &[("COEVON_CBM", &engine)]);
+    host.call("setLanguage", json!({"code": "zh-CN"})).unwrap();
     // Stopping another reading than this one does nothing; stopping this one is confirmed once it has stopped, nothing
     // is saved or opened, and another map can be asked for then.
     host.call("createMap", json!({"repo": repo})).unwrap();
@@ -3637,7 +3638,7 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
         serde_json::from_slice(&fs::read(host.state["project"]["map"].as_str().unwrap()).unwrap())
             .unwrap();
     assert!(
-        map["summary"].as_str().unwrap().ends_with("; reviewed."),
+        map["summary"].as_str().unwrap().ends_with("，已经看过。"),
         "{}",
         map["summary"]
     );
