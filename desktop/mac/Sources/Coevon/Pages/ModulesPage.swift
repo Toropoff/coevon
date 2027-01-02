@@ -57,21 +57,6 @@ import Foundation
 
     // MARK: The modules
 
-    private static func kindLabel(_ value: String) -> String {
-        switch value {
-        case "环境变量": return tr("modules-kind-environment-variable")
-        case "外部 HTTP": return tr("modules-kind-external-http")
-        case "外部地址": return tr("modules-kind-external-address")
-        case "外部服务": return tr("modules-kind-external-service")
-        case "HTTP 客户端": return tr("modules-kind-http-client")
-        case "对外接口": return tr("modules-kind-public-interface")
-        case "HTTP 服务": return tr("modules-kind-http-service")
-        case "数据库": return tr("modules-kind-database")
-        case "数据表": return tr("modules-kind-database-table")
-        default: return value
-        }
-    }
-
     private func showRows(_ d: MapData) {
         let looking = Activity.view
         var groups: [(name: String, modules: [Module])] = []
@@ -89,8 +74,8 @@ import Foundation
                 }
                 let count = Kit.hint(tr("details-text-3", ["count": modules.count])).align(nil, .end)
                 return StepRows.Row(
-                    id: m.id, name: tr("modules-text", ["name": m.name, "kind": Self.kindLabel(m.kind)]),
-                    head: i == 0 ? row(8, Kit.title(Self.kindLabel(name)), count).margin(18, 4, 8) : nil,
+                    id: m.id, name: tr("modules-text", ["name": m.name, "kind": kindLabel(m.kind)]),
+                    head: i == 0 ? row(8, Kit.title(kindLabel(name)), count).margin(18, 4, 8) : nil,
                     version: version(
                         d.serial, isDark, said, StepRows.hops(m.id), looking.preview?.contains(m.id), looking.marks?[m.id])
                 ) { Self.body(d, m, said) }

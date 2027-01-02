@@ -142,6 +142,10 @@ public sealed partial class MainWindow : Window, IShell
         Root.ActualThemeChanged += (_, _) => { graph.Refresh(); details.Rebuild(); };
         Closed += (_, _) =>
         {
+            AppTitleBar.LayoutUpdated -= UpdateCaptionInput;
+            AppWindow.Changed -= OnCaptionWindowChanged;
+            captionInput = null;
+            captionToggle = null;
             reloadTimer.Stop();
             loading?.Cancel();
             guide.ClearProject();
@@ -202,6 +206,9 @@ public sealed partial class MainWindow : Window, IShell
 
     bool captionReady, captionQueued;
     InputNonClientPointerSource? captionInput;
+    Button? captionToggle;
+    RectInt32[]? captionRegions;
+    bool inputUpdateQueued;
 
     bool CaptionIsMinimized => AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized }
         || IsIconic(WindowNative.GetWindowHandle(this));
@@ -229,6 +236,7 @@ public sealed partial class MainWindow : Window, IShell
             FitCaptionGap();
             captionInput = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
             AppTitleBar.LayoutUpdated += UpdateCaptionInput;
+            QueueCaptionInput();
         }));
     }
 
@@ -249,8 +257,17 @@ public sealed partial class MainWindow : Window, IShell
         if (rightColumn.Width.Value != right) rightColumn.Width = new GridLength(right);
     }
 
-    void UpdateCaptionInput(object? sender, object args)
+    void UpdateCaptionInput(object? sender, object args) => QueueCaptionInput();
+
+    void QueueCaptionInput()
     {
+        if (inputUpdateQueued || captionInput is null || closeConfirmed) return;
+        inputUpdateQueued = DispatcherQueue.TryEnqueue(ApplyCaptionInput);
+    }
+
+    void ApplyCaptionInput()
+    {
+        inputUpdateQueued = false;
         if (captionInput is not { } input || closeConfirmed || CaptionIsMinimized
             || AppTitleBar.XamlRoot is not { } xamlRoot) return;
 
@@ -259,8 +276,10 @@ public sealed partial class MainWindow : Window, IShell
         var titleBar = AppWindow.TitleBar;
         int right = AppWindow.ClientSize.Width - titleBar.RightInset;
         double scale = xamlRoot.RasterizationScale;
+        if (captionToggle is not { IsLoaded: true })
+            captionToggle = FindPart<Button>(AppTitleBar, "PART_PaneToggleButton");
         FrameworkElement?[] controls =
-            [FindPart<Button>(AppTitleBar, "PART_PaneToggleButton"), ProjectBtn, Search, AppTitleBar.RightHeader as FrameworkElement];
+            [captionToggle, ProjectBtn, Search, AppTitleBar.RightHeader as FrameworkElement];
         var regions = new List<RectInt32>(controls.Length);
         foreach (var control in controls)
         {
@@ -272,8 +291,10 @@ public sealed partial class MainWindow : Window, IShell
             int height = (int)Math.Round(bounds.Bottom * scale) - y;
             if (width > 0 && height > 0) regions.Add(new RectInt32(x, y, width, height));
         }
-        if (!input.GetRegionRects(NonClientRegionKind.Passthrough).SequenceEqual(regions))
-            input.SetRegionRects(NonClientRegionKind.Passthrough, regions.ToArray());
+        if (captionRegions != null && captionRegions.SequenceEqual(regions)) return;
+        var next = regions.ToArray();
+        input.SetRegionRects(NonClientRegionKind.Passthrough, next);
+        captionRegions = next;
     }
 
     [StructLayout(LayoutKind.Sequential)]

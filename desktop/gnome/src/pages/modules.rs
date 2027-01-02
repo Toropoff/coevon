@@ -8,7 +8,7 @@ use crate::json::word;
 use crate::model::activity;
 use crate::model::map::{MapData, Module};
 use crate::model::same_path;
-use crate::tr::joined;
+use crate::tr::{joined, kind_label};
 use crate::ui::canvas::icon_name;
 use crate::ui::keyed::{Keyed, item};
 use crate::ui::kit::{self, LabelExt, Panel, go};
@@ -94,21 +94,6 @@ fn used_by(d: &MapData, id: &str) -> String {
         users = more
     )
 }
-fn kind_label(value: &str) -> String {
-    match value {
-        "环境变量" => tr!("modules-kind-environment-variable"),
-        "外部 HTTP" => tr!("modules-kind-external-http"),
-        "外部地址" => tr!("modules-kind-external-address"),
-        "外部服务" => tr!("modules-kind-external-service"),
-        "HTTP 客户端" => tr!("modules-kind-http-client"),
-        "对外接口" => tr!("modules-kind-public-interface"),
-        "HTTP 服务" => tr!("modules-kind-http-service"),
-        "数据库" => tr!("modules-kind-database"),
-        "数据表" => tr!("modules-kind-database-table"),
-        _ => value.to_owned(),
-    }
-}
-
 fn body(d: &MapData, m: &Module, kept: &str) -> gtk::Widget {
     let pic = kit::icon(icon_name(module_icon(m)));
     pic.set_pixel_size(20);

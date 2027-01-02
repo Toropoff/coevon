@@ -210,21 +210,6 @@ public sealed partial class ModulesView : UserControl
         return ((char)(int)s).ToString();
     }
 
-    // Stored map categories are also used by the scanner. Translate only their display labels.
-    static string KindLabel(string? value) => value switch
-    {
-        "环境变量" => Tr.T("modules-kind-environment-variable"),
-        "外部 HTTP" => Tr.T("modules-kind-external-http"),
-        "外部地址" => Tr.T("modules-kind-external-address"),
-        "外部服务" => Tr.T("modules-kind-external-service"),
-        "HTTP 客户端" => Tr.T("modules-kind-http-client"),
-        "对外接口" => Tr.T("modules-kind-public-interface"),
-        "HTTP 服务" => Tr.T("modules-kind-http-service"),
-        "数据库" => Tr.T("modules-kind-database"),
-        "数据表" => Tr.T("modules-kind-database-table"),
-        _ => value ?? "",
-    };
-
     public void SetData(MapData d)
     {
         var switched = !SameMap(bound?.MapPath, d.MapPath);
@@ -241,7 +226,7 @@ public sealed partial class ModulesView : UserControl
         var groups = new List<ModuleGroup>();
         foreach (var grp in d.Modules.GroupBy(m => string.IsNullOrEmpty(m.Group) ? Tr.T("chat-other") : m.Group!))
         {
-            var g = new ModuleGroup { Name = KindLabel(grp.Key) };
+            var g = new ModuleGroup { Name = Tr.ModuleKindLabel(grp.Key) };
             foreach (var m in grp)
             {
                 var facts = new List<string>();
@@ -253,7 +238,7 @@ public sealed partial class ModulesView : UserControl
                 var users = d.Users[m.Id];
                 var item = new ModuleItem
                 {
-                    Id = m.Id, Name = m.Name, Kind = KindLabel(m.Kind), What = m.What ?? "", Glyph = GlyphFor(m),
+                    Id = m.Id, Name = m.Name, Kind = Tr.ModuleKindLabel(m.Kind), What = m.What ?? "", Glyph = GlyphFor(m),
                     Facts = string.Join(" · ", facts),
                     UsedBy = users.Count == 0 ? Tr.T("layout-used-by-no-step") : Tr.T("modules-text-3", ("count", users.Count), ("join", string.Join(Tr.T("list-sep"), users.Take(4).Select(u => u.Step))), ("users", (users.Count > 4 ? Tr.T("main-others") : ""))),
                 };
