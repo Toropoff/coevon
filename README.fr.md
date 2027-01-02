@@ -25,7 +25,7 @@
 
 <p align="center"><a href="https://rockpunkgod.github.io/coevon/video/coevon-v1.3-en.mp4">▶ Voir le film Coevon v1.3 (96 s, avec le son)</a></p>
 
-> **🐧 Preuve concrète sur le noyau Linux :** `[PATCH net v2] docs: networking: ethtool: Fix the C33 PSE substate list` (où Coevon a indexé les enums UAPI dans `include/uapi/linux/ethtool.h` pour repérer l’écart) a été revu par Köry Maincent et appliqué à `netdev/net.git` par Jakub Kicinski sous le commit **[`5a448d46a7cc`](https://git.kernel.org/netdev/net/c/5a448d46a7cc)** (*pas encore dans l’arbre principal de Linus ni dans une version officielle*). Cartes interactives sans installation : [Linux complet (96 080 fichiers)](https://rockpunkgod.github.io/coevon/linux/) · [`net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/) · [`iio-rescale`](https://rockpunkgod.github.io/coevon/linux-iio/).
+> 🐧 Le **[commit `5a448d46a7cc` de la branche principale de Linux](https://github.com/torvalds/linux/commit/5a448d46a7ccedc553b3fc549eca75f12437d0a7)** explique comment Coevon a aidé à corriger la liste des sous-états C33 PSE dans la documentation d’`ethtool`. Avec l’aide de Codex, nous avons comparé cette liste aux énumérations de l’UAPI indexées par Coevon dans `include/uapi/linux/ethtool.h`. Deux énumérations citées n’existaient pas et une autre manquait. Köry Maincent a relu le correctif et Jakub Kicinski l’a intégré à `netdev/net.git`. Après correction, `kernel-doc` en affiche huit au lieu de sept. Cartes interactives sans installation : [Linux complet (96 080 fichiers)](https://rockpunkgod.github.io/coevon/linux/) · [`net/ipv4`](https://rockpunkgod.github.io/coevon/linux-ipv4/) · [`iio-rescale`](https://rockpunkgod.github.io/coevon/linux-iio/).
 
 ---
 
