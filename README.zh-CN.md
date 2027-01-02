@@ -106,6 +106,8 @@ Coevon 的目标不是替代内核 fuzzer（Syzkaller）或规则扫描器（Sma
 
 > **[Linux 主线提交 `5a448d46a7cc`](https://github.com/torvalds/linux/commit/5a448d46a7ccedc553b3fc549eca75f12437d0a7)** 记录了 Coevon 如何帮助修正 `ethtool` 文档中的 C33 PSE 子状态列表。在 Codex 协助下，我们对照 Coevon 在 `include/uapi/linux/ethtool.h` 中索引的 UAPI 枚举逐项核查，发现文档引用了两个不存在的枚举，还漏掉了一个。Köry Maincent 审阅了补丁，Jakub Kicinski 将其合入 `netdev/net.git`。修正前，`kernel-doc` 只列出 7 个子状态枚举，修正后列出了全部 8 个。
 >
+> **已获 `Reviewed-by`（`linux-iio`，待维护者合入）：** `[PATCH] iio: light: al3010: Advertise the writable scale for the lowest range`（使用 Coevon 追踪 `drivers/iio/light/al3010.c` 回调）已获 `Reviewed-by: David Heidelberg <david@ixit.cz>`；已通过 QEMU 本地 KUnit 测试与 ARM/arm64 交叉编译。
+>
 > **顺手揪出真实 Linux 内核 Bug 并提上游补丁**：通过 Coevon 从 `iio-rescale` 架构图一键下钻 `rescale_read_raw()` → `rescale_process_offset()`，发现负定点缩放符号 Bug（`-1.5` 编码为 `(-1, 500000)` 被误算成除以 `-0.5`，offset `-3` 静默变成 `-11`）。锁定精确文件范围交给 Codex 协作完成修复与单测后，已向 `linux-iio` 提交 **`[PATCH v4 1/2]` & `[PATCH v4 2/2]`**（QEMU `x86_64` / `i386` 下 **62/62 KUnit 全部通过**）—— [查看 `lore.kernel.org` v4 上游讨论串](https://lore.kernel.org/all/20261213041557.180-1-carsonwhite060@gmail.com/) · [完整英文复盘](https://dev.to/carson_white_52bb94614a48/how-a-zero-llm-c-architecture-map-helped-trace-a-linux-kernel-bug-iio-rescale-coevon-v11-5cg)。
 
 ---
