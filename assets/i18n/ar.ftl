@@ -123,6 +123,8 @@ guide-raw = تصدير فروقات Git الكاملة
 guide-raw-saved = حُفظت الفروقات في مجلد المهمة
 guide-evidence = عرض الأدلة
 guide-inspect-map = خريطة الشيفرة
+guide-rebuild-map = إعادة بناء الخريطة
+guide-rebuild-map-tip = أنشئ مسودة جديدة من الشيفرة الحالية وافتحها مع الاحتفاظ بالخريطة الأصلية.
 guide-clear = قفل الكل
 guide-reading = جار تحديد الميزات والصفحات…
 guide-empty = لا توجد ميزات مطابقة. افتح خريطة الشيفرة.
@@ -274,6 +276,7 @@ menu-motion-system = حسب إعداد الحركة في النظام
 menu-motion-on = الحركة مفعّلة
 menu-motion-reduced = تقليل الحركة
 menu-language = اللغة · Language
+menu-map-language = لغة الخريطة
 menu-language-system = حسب إعداد النظام
 menu-keys = اختصارات لوحة المفاتيح
 

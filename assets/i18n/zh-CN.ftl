@@ -123,6 +123,8 @@ guide-raw = 导出完整 Git 差异
 guide-raw-saved = 差异已保存在任务文件夹
 guide-evidence = 查看依据
 guide-inspect-map = 完整代码图
+guide-rebuild-map = 重建地图
+guide-rebuild-map-tip = 根据当前代码生成并打开新的草图，保留原地图。
 guide-clear = 重新锁定全部
 guide-reading = 正在整理功能和页面…
 guide-empty = 没找到匹配的功能。可以打开完整代码图查看。
@@ -270,6 +272,7 @@ menu-motion-system = 跟随系统动画设置
 menu-motion-on = 开启动效
 menu-motion-reduced = 减少动效
 menu-language = 语言 · Language
+menu-map-language = 地图语言
 menu-language-system = 跟随系统
 menu-keys = 键盘快捷键
 

@@ -123,6 +123,8 @@ guide-raw = Exporter le diff Git complet
 guide-raw-saved = Diff enregistré dans le dossier de la tâche
 guide-evidence = Voir les sources
 guide-inspect-map = Carte du code
+guide-rebuild-map = Reconstruire la carte
+guide-rebuild-map-tip = Crée et ouvre un brouillon à partir du code actuel en conservant la carte d’origine.
 guide-clear = Tout verrouiller
 guide-reading = Recherche des fonctions et pages…
 guide-empty = Aucun résultat. Essayez la carte du code.
@@ -271,6 +273,7 @@ menu-motion-system = Utiliser le réglage d'animation du système
 menu-motion-on = Animations activées
 menu-motion-reduced = Réduire les animations
 menu-language = Langue · Language
+menu-map-language = Langue de la carte
 menu-language-system = Utiliser le réglage du système
 menu-keys = Raccourcis clavier
 

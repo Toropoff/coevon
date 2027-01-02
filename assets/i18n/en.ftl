@@ -123,6 +123,8 @@ guide-raw = Export full Git diff
 guide-raw-saved = Git diff saved in the task folder
 guide-evidence = Show evidence
 guide-inspect-map = Code map
+guide-rebuild-map = Rebuild map
+guide-rebuild-map-tip = Build and open a new draft from the current code, keeping the original map.
 guide-clear = Lock all
 guide-reading = Finding features and pages…
 guide-empty = No matching features. Try the code map.
@@ -271,6 +273,7 @@ menu-motion-system = Use system animation setting
 menu-motion-on = Animations on
 menu-motion-reduced = Reduce animations
 menu-language = Language
+menu-map-language = Map language
 menu-language-system = Use system setting
 menu-keys = Keyboard shortcuts
 

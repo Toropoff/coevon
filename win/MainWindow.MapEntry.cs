@@ -26,6 +26,7 @@ public sealed partial class MainWindow
     void StartCreateMap() => _ = CreateMapGuarded();
     public void ExpandDraft() => expandDraft?.Invoke();
     public void StopDraft() => stopDraft?.Invoke();
+    public void RebuildMap(MapData map) => _ = CreateMapGuarded(map.Repo, redraw: true, copyFrom: map);
 
     public async Task OpenDraft()
     {
@@ -78,7 +79,7 @@ public sealed partial class MainWindow
         catch (Exception e) { App.Problem(e); }
     }
 
-    async Task CreateMapGuarded(string? chosen = null, bool redraw = false, long? retry = null)
+    async Task CreateMapGuarded(string? chosen = null, bool redraw = false, long? retry = null, MapData? copyFrom = null)
     {
         if (creatingMap)
         {
@@ -103,7 +104,7 @@ public sealed partial class MainWindow
             return;
         }
         creatingMap = true;
-        try { await CreateMapAsync(chosen, redraw, retry); }
+        try { await CreateMapAsync(chosen, redraw, retry, copyFrom); }
         catch (Exception e) { App.Problem(e); }
         finally { creatingMap = draftAside = false; expandDraft = stopDraft = null; pendingDraftName = null; }
     }
@@ -135,7 +136,7 @@ public sealed partial class MainWindow
     /// can still draw it. When the reading fails in a way that may pass, nothing is kept, the project that was open
     /// stays open, and the dialog offers to read again.
     /// </summary>
-    async Task CreateMapAsync(string? chosen, bool redraw, long? retry)
+    async Task CreateMapAsync(string? chosen, bool redraw, long? retry, MapData? copyFrom)
     {
         if ((chosen ?? await PickRepoAsync()) is not { Length: > 0 } repo) return;
         var source = repo;
@@ -164,7 +165,8 @@ public sealed partial class MainWindow
         long asked = 0;
         var dialog = new ContentDialog
         {
-            Title = Tr.T("entry-make-map-for-repository"), CloseButtonText = Tr.T("entry-keep-in-background"), SecondaryButtonText = Tr.T("chat-stop"), DefaultButton = ContentDialogButton.None, IsPrimaryButtonEnabled = false,
+            Title = Tr.T(copyFrom != null ? "guide-rebuild-map" : "entry-make-map-for-repository"),
+            CloseButtonText = Tr.T("entry-keep-in-background"), SecondaryButtonText = Tr.T("chat-stop"), DefaultButton = ContentDialogButton.None, IsPrimaryButtonEnabled = false,
             Content = Kit.Column(12,
                 Kit.Hint(folder.Length > 0 ? Tr.T("entry-repository-reads-code-only", ("repo", folder)) : Tr.T("menu-open-project-tip")),
                 Kit.Hint(Tr.T("entry-can-keep-working")), Kit.Column(8, rows.Select(r => (UIElement)r.Row).ToArray()), progress, result),
@@ -244,7 +246,13 @@ public sealed partial class MainWindow
                 Host.Message += Heard;
                 try
                 {
-                    var reply = redraw ? await Host.CallAsync("draftFromCode", new { aside = draftAside, retry }) : await Host.CallAsync("createMap", new { repo = source, aside = draftAside });
+                    var reply = redraw
+                        ? await Host.CallAsync("draftFromCode", new
+                        {
+                            aside = draftAside, retry, mapLanguage,
+                            copyFrom = copyFrom == null ? null : new { map = copyFrom.MapPath, repo = copyFrom.Repo },
+                        })
+                        : await Host.CallAsync("createMap", new { repo = source, aside = draftAside, mapLanguage });
                     // Reopen by checkout, but retry with the folder the person picked.
                     if (reply.TryGetProperty("repo", out var top)) repo = top.GetString() ?? repo;
                     pendingDraftName = null;
@@ -362,7 +370,7 @@ public sealed partial class MainWindow
         // aside and the map is in front.
         if (made) dialog.Hide();
         await shown;
-        if (again) await CreateMapAsync(source, redraw, redraw ? asked : null);
+        if (again) await CreateMapAsync(source, redraw, redraw ? asked : null, copyFrom);
     }
 
     async Task FinishAside(CreatingState state, string path, string repo, bool redraw)

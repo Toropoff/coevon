@@ -52,7 +52,7 @@ pub struct Flags {
     /// Draw the kept map again from the code even when it may hold someone's work (the old one is kept beside it)
     #[arg(long)]
     pub refresh: bool,
-    /// The language of the page and the messages: zh-CN, en, fr, es, ru or ar (default: the system's)
+    /// Language of the draft, page and messages. By default new drafts use English and the page uses the system language.
     #[arg(long, value_name = "CODE")]
     pub lang: Option<String>,
     /// Print one JSON object (html, map, kind, stages, steps, files, seconds) and nothing else on stdout
@@ -266,13 +266,7 @@ fn open_on(
     // Everything from here on is said in the person's language.
     let lang = i18n::system_language(flags.lang.as_deref());
     i18n::set(lang);
-    if let Some(code) = flags
-        .lang
-        .as_deref()
-        .filter(|code| i18n::language_code(code).is_none())
-    {
-        return Err(say("oneshot-unknown-language", &[("lang", &code)]));
-    }
+    let map_lang = first_map::map_language(flags.lang.as_deref())?;
     let asked = request
         .path
         .clone()
@@ -350,6 +344,7 @@ fn open_on(
         ws: &ws,
         project: &project,
         lang,
+        map_lang,
         flags,
         asked: &asked,
         place: &place,
@@ -493,6 +488,7 @@ struct Work<'a> {
     ws: &'a Workspace,
     project: &'a str,
     lang: &'static str,
+    map_lang: &'static str,
     flags: &'a Flags,
     asked: &'a Path,
     place: &'a Place,
@@ -544,7 +540,7 @@ impl Work<'_> {
         let drawn = first_map::build_with(
             self.ws,
             self.project,
-            self.lang,
+            self.map_lang,
             &reader,
             cancel::flag(),
             &progress,
@@ -575,7 +571,7 @@ impl Work<'_> {
         let map = first_map::folder_overview(
             self.ws,
             self.project,
-            self.lang,
+            self.map_lang,
             &cancel::flag(),
             &progress,
         )

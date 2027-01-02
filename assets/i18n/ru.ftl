@@ -123,6 +123,8 @@ guide-raw = Выгрузить полный diff Git
 guide-raw-saved = Файл сохранён в папке задачи
 guide-evidence = Основания
 guide-inspect-map = Карта кода
+guide-rebuild-map = Перестроить карту
+guide-rebuild-map-tip = Создать и открыть новый черновик по текущему коду. Исходная карта сохранится.
 guide-clear = Заблокировать всё
 guide-reading = Поиск функций и страниц…
 guide-empty = Совпадений нет. Откройте карту кода.
@@ -273,6 +275,7 @@ menu-motion-system = Как в настройках анимации систе�
 menu-motion-on = Анимация включена
 menu-motion-reduced = Меньше анимации
 menu-language = Язык · Language
+menu-map-language = Язык карты
 menu-language-system = Как в системе
 menu-keys = Сочетания клавиш
 

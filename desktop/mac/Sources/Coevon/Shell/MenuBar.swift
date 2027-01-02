@@ -141,6 +141,13 @@ import CoevonCore
         out.append(.more(tr("menu-language"), languages.map { code, name in
             .item(check(Words.choice == code), name) { app.set(language: code) }
         }))
+        out.append(.more(tr("menu-map-language"), Words.languages.map { code, name in
+            .item(check(c.mapLanguage == code), name) {
+                app.choices.mapLanguage = code
+                app.saveWindow()
+                app.refresh()
+            }
+        }))
         return out
     }
     private static func project() -> [MenuLine] {

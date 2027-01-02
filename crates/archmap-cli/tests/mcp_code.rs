@@ -676,7 +676,7 @@ fn advertised_file_symbols_operation_matches_its_cli_alias() {
 }
 
 #[test]
-fn first_map_for_agents_stays_chinese_with_an_english_interface() {
+fn first_map_for_agents_accepts_a_language_and_defaults_to_english() {
     if common::reader().is_none() {
         return;
     }
@@ -684,24 +684,46 @@ fn first_map_for_agents_stays_chinese_with_an_english_interface() {
     let repo = tmp.path().join("shop");
     fs::create_dir(&repo).unwrap();
     fs::write(repo.join("app.py"), "def main():\n    return 1\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_coevon"))
-        .env("ARCHMAP_LANGUAGE", "en")
-        .env("ARCHMAP_DATA_DIR", tmp.path().join("data"))
-        .args(["first-map", "--root"])
-        .arg(&repo)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_coevon"))
+            .env("ARCHMAP_LANGUAGE", "ru")
+            .env("ARCHMAP_DATA_DIR", tmp.path().join("data"))
+            .args(["first-map", "--root"])
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let english = cli(&[]);
+    let chinese = cli(&["--lang", "zh-CN"]);
+    assert_eq!(english["version"], "Draft");
+    assert_eq!(chinese["version"], "草图");
+    assert_eq!(english["stages"][0]["nodes"][0]["title"], "main");
+    let path = tmp.path().join("map.json");
+    fs::write(&path, english.to_string()).unwrap();
+    let replies = exchange(
+        &repo,
+        &path,
+        &[
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"first_map","arguments":{}}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"first_map","arguments":{"lang":"zh-CN"}}}),
+        ],
     );
-    let map: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(map["summary"]
-        .as_str()
-        .unwrap()
-        .starts_with("由代码推出的草图"));
-    assert_eq!(map["version"], "草图");
+    assert_eq!(replies.len(), 3);
+    for (reply, version) in replies[1..].iter().zip(["Draft", "草图"]) {
+        let content = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("unexpected MCP reply: {reply}"));
+        let doc: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(doc["version"], version);
+    }
 }
 
 #[test]

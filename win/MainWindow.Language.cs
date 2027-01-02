@@ -16,14 +16,20 @@ public sealed partial class MainWindow
 {
     /// <summary>The project the title bar names, so it can be said again in another language.</summary>
     string? shownProject;
+    string mapLanguage = "en";
 
     void InitLanguage()
     {
         // The language itself was set before the window was made (EarlyLanguage).
         followWindows = Choice("", Tr.T("menu-language-system"));
         foreach (var (code, name) in Tr.Languages)
+        {
             // Each language is named in itself, so whoever can't read the current one still finds theirs.
             Choice(code, name);
+            var mapChoice = new RadioMenuFlyoutItem { Text = name, GroupName = "mapLanguage", IsChecked = code == mapLanguage };
+            mapChoice.Click += (_, _) => { mapLanguage = code; SaveWindow(); };
+            MapLanguageMenu.Items.Add(mapChoice);
+        }
         Tr.Changed += ApplyLanguage;
         ApplyLanguage();
     }
@@ -126,6 +132,7 @@ public sealed partial class MainWindow
             (MotionOn, "menu-motion-on", null),
             (MotionReduced, "menu-motion-reduced", null),
             (LanguageMenu, "menu-language", "menu-language-tip"),
+            (MapLanguageMenu, "menu-map-language", null),
             (KeysItem, "menu-keys", null),
         })
         {
