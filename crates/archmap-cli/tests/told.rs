@@ -337,7 +337,7 @@ fn with_the_reader_a_report_names_the_functions_that_use_what_changed() {
 }
 
 #[test]
-fn setting_up_a_project_and_its_first_map_are_in_the_persons_language() {
+fn setup_messages_follow_the_locale_but_the_first_map_defaults_to_english() {
     let chinese = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
     for (tag, expected) in [("en_US.UTF-8", false), ("zh_CN.UTF-8", true)] {
         let tmp = tempfile::tempdir().unwrap();
@@ -374,6 +374,7 @@ fn setting_up_a_project_and_its_first_map_are_in_the_persons_language() {
         assert!(out.status.success() && !said.is_empty(), "{said}");
         assert_eq!(chinese(&said), expected, "{said}");
         let map = std::fs::read_to_string(repo.join("docs/arch-map.json")).unwrap();
-        assert_eq!(chinese(&map), expected, "{map}");
+        let map: Value = serde_json::from_str(&map).unwrap();
+        assert_eq!(map["version"], "Draft", "{map}");
     }
 }

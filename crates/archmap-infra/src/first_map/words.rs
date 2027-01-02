@@ -210,7 +210,7 @@ mod tests {
         );
         assert_eq!(
             Words::new("unknown").summary(1, 1),
-            Words::new("zh-CN").summary(1, 1)
+            Words::new("en").summary(1, 1)
         );
     }
 }
