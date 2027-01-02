@@ -3644,6 +3644,49 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
     assert_eq!(map["version"], "1");
 }
 
+#[cfg(unix)]
+#[test]
+fn rebuilt_drafts_use_the_external_maps_folder_and_reject_redirects() {
+    let Some(engine) = engine() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let original = project(&root);
+    let repo = root.join("repo");
+    let before = fs::read(&original).unwrap();
+    let maps = root.join("external");
+    let output = maps.join("rebuilt-maps");
+    fs::create_dir(&maps).unwrap();
+    let mut host = Host::start_with(
+        &root,
+        &[
+            ("ARCHMAP_DESKTOP_STATE", Path::new("")),
+            ("COEVON_HOME", &root.join("home")),
+            ("COEVON_MAPS", &maps),
+            ("COEVON_CBM", &engine),
+        ],
+    );
+    host.call("openProject", json!({"map":original,"repo":repo}))
+        .unwrap();
+    let params = json!({"copyFrom":{"map":original,"repo":repo},"aside":true});
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &output).unwrap();
+    assert!(host.call("draftFromCode", params.clone()).is_err());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(&output).unwrap();
+
+    let request = host.call("draftFromCode", params).unwrap();
+    host.until("external draft", |h| {
+        let c = &h.state["creating"];
+        c["asked"] == request["asked"] && c["state"] != "reading"
+    });
+    let c = &host.state["creating"];
+    assert_eq!(c["state"], "done", "{c}");
+    assert!(dunce(Path::new(c["map"].as_str().unwrap())).starts_with(output));
+    assert!(!root.join("home/state/rebuilt-maps").exists());
+    assert_eq!(fs::read(original).unwrap(), before);
+}
+
 #[test]
 fn rebuilding_a_map_opens_a_separate_draft_and_keeps_the_original() {
     let Some(engine) = engine() else { return };
