@@ -37,6 +37,7 @@ public sealed partial class MainWindow
     RadioMenuFlyoutItem MapChoice(string code, string name)
     {
         var mapChoice = new RadioMenuFlyoutItem { Text = name, GroupName = "mapLanguage", IsChecked = code == mapLanguage };
+        AutomationProperties.SetName(mapChoice, name);
         mapChoice.Click += (_, _) => { mapLanguage = code; SaveWindow(); };
         MapLanguageMenu.Items.Add(mapChoice);
         return mapChoice;
@@ -64,7 +65,11 @@ public sealed partial class MainWindow
         // GraphView and DrillView), since the order things run in reads left to right in every language.
         Root.FlowDirection = Tr.Direction;
         AppTitleBar.FlowDirection = Tr.Direction;
-        if (followInterface != null) followInterface.Text = Tr.T("menu-map-language-auto");
+        if (followInterface != null)
+        {
+            followInterface.Text = Tr.T("menu-map-language-auto");
+            AutomationProperties.SetName(followInterface, followInterface.Text);
+        }
         if (followWindows != null)
         {
             followWindows.Text = Tr.T("menu-language-system");
