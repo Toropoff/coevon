@@ -276,6 +276,7 @@ menu-motion-on = Анимация включена
 menu-motion-reduced = Меньше анимации
 menu-language = Язык · Language
 menu-map-language = Язык карты
+menu-map-language-auto = Как в интерфейсе
 menu-language-system = Как в системе
 menu-keys = Сочетания клавиш
 

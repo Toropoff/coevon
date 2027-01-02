@@ -421,7 +421,7 @@ fn out_writes_the_map_and_page_where_asked_and_failures_print_nothing_on_stdout(
 }
 
 #[test]
-fn new_maps_use_english_unless_a_language_is_selected() {
+fn interactive_maps_follow_the_interface_but_first_map_defaults_to_english() {
     let place = Place::new();
     let repo = place.root.join("kernel");
     write(
@@ -441,7 +441,10 @@ fn new_maps_use_english_unless_a_language_is_selected() {
             .env("COEVON_CBM", place.root.join("no-such-reader"));
         cmd
     };
-    for (args, version) in [(&[][..], "Draft"), (&["--lang", "ru"][..], "Черновик")] {
+    for (args, interactive, agent) in [
+        (&[][..], "Черновик", "Draft"),
+        (&["--lang", "zh-CN"][..], "草图", "草图"),
+    ] {
         let out = command()
             .arg("map")
             .arg(&repo)
@@ -452,7 +455,7 @@ fn new_maps_use_english_unless_a_language_is_selected() {
         let map = fs::read_to_string(said(&out)["map"].as_str().unwrap()).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&map).unwrap()["version"],
-            version
+            interactive
         );
 
         let out = command()
@@ -465,7 +468,7 @@ fn new_maps_use_english_unless_a_language_is_selected() {
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stdout).unwrap()["version"],
-            version
+            agent
         );
     }
 }

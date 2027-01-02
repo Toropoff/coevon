@@ -146,8 +146,13 @@ pub fn rebuild_place(
     settings: &Path,
     attempt: u64,
 ) -> Result<(Workspace, String, PathBuf), String> {
-    let data = data_dir(settings).ok_or(say("pmaps-can-t-find-archmap", &[]))?;
-    let parent = data.join("rebuilt-maps").join(format!(
+    let base = if cfg!(unix) && std::env::var_os("ARCHMAP_DESKTOP_STATE").is_none() {
+        kept_folder(settings)
+    } else {
+        data_dir(settings)
+    }
+    .ok_or_else(|| say("pmaps-can-t-find-archmap", &[]))?;
+    let parent = base.join("rebuilt-maps").join(format!(
         "{}-{}-{attempt}",
         crate::timeline::epoch_millis(),
         std::process::id()

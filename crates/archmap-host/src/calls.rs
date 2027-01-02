@@ -612,6 +612,15 @@ impl Call {
     }
 }
 
+// Capture the interface language before starting the worker, even for older clients
+// that omit mapLanguage. Agent requests have their own English default.
+fn desktop_map_language(choice: Option<&str>) -> Result<&'static str, String> {
+    match choice {
+        None | Some("auto") => Ok(archmap_infra::i18n::current()),
+        Some(code) => archmap_infra::first_map::map_language(Some(code)),
+    }
+}
+
 fn todo<'a>(session: &'a mut crate::Session, key: &str) -> Result<(usize, &'a mut Todo), String> {
     let todos = &mut session.prefs.todos;
     let index = view::todo_keys(todos, session.project.as_ref())
@@ -778,7 +787,7 @@ impl crate::Session {
                         Destination::New,
                     )
                 };
-                let lang = archmap_infra::first_map::map_language(map_language.as_deref())?;
+                let lang = desktop_map_language(map_language.as_deref())?;
                 return Ok(self
                     .creating
                     .start(place, destination, aside, lang, &self.wake));
@@ -819,7 +828,7 @@ impl crate::Session {
                     }
                     (p, copy_from.is_some())
                 };
-                let lang = archmap_infra::first_map::map_language(map_language.as_deref())?;
+                let lang = desktop_map_language(map_language.as_deref())?;
                 let (place, destination) = if copy {
                     let place = project::maps::rebuild_place(
                         p,

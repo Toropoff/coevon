@@ -351,6 +351,11 @@ public sealed partial class MainWindow : Window, IShell
             try
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(WindowFile));
+                // AppState writes snake_case. Also accept the camelCase used by other clients.
+                if ((doc.RootElement.TryGetProperty("map_language", out var mapLang) ||
+                     doc.RootElement.TryGetProperty("mapLanguage", out mapLang)) &&
+                    mapLang.ValueKind == JsonValueKind.String && mapLang.GetString() is { } code &&
+                    Tr.Languages.Any(language => language.Code == code)) mapLanguage = code;
                 w = doc.RootElement.GetProperty("w").GetInt32();
                 h = doc.RootElement.GetProperty("h").GetInt32();
                 maximized = doc.RootElement.GetProperty("max").GetBoolean();
@@ -358,8 +363,6 @@ public sealed partial class MainWindow : Window, IShell
                 if (doc.RootElement.TryGetProperty("motion", out var motion)) Motion.Choice = motion.GetString() ?? "";
                 if (doc.RootElement.TryGetProperty("requirements", out var marks)) requirementMarks = marks.GetBoolean();
                 if (doc.RootElement.TryGetProperty("assembly", out var target) && target.ValueKind == JsonValueKind.String) assemblyTarget = target.GetString();
-                if (doc.RootElement.TryGetProperty("mapLanguage", out var mapLang) && mapLang.ValueKind == JsonValueKind.String &&
-                    mapLang.GetString() is { } code && Tr.Languages.Any(language => language.Code == code)) mapLanguage = code;
             }
             catch { }
         }

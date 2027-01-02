@@ -1654,7 +1654,9 @@ fn overview_opens_without_a_reader_and_only_resolves_listed_children() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "tree"]);
     let mut host = Host::start_with(&root, &[("COEVON_CBM", &root.join("missing-reader"))]);
+    host.call("setLanguage", json!({"code": "fr"})).unwrap();
     host.call("createMap", json!({"repo": repo})).unwrap();
+    host.call("setLanguage", json!({"code": "en"})).unwrap();
     host.until("overview completed", |h| {
         h.state
             .get("creating")
@@ -1665,7 +1667,7 @@ fn overview_opens_without_a_reader_and_only_resolves_listed_children() {
     let project = &host.state["project"];
     let map = project["map"].clone();
     let doc: Value = serde_json::from_slice(&fs::read(map.as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(doc["version"], "Draft");
+    assert_eq!(doc["version"], "Ébauche");
     let revision = project["revision"].clone();
     let folders = project["mapState"]["overview"].as_object().unwrap();
     let id = folders
@@ -3515,6 +3517,7 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
     git(&["add", "-A"]);
     git(&["commit", "-qm", "base"]);
     let mut host = Host::start_with(&root, &[("COEVON_CBM", &engine)]);
+    host.call("setLanguage", json!({"code": "zh-CN"})).unwrap();
     // Stopping another reading than this one does nothing; stopping this one is confirmed once it has stopped, nothing
     // is saved or opened, and another map can be asked for then.
     host.call("createMap", json!({"repo": repo})).unwrap();
@@ -3635,11 +3638,54 @@ fn a_repository_gets_a_first_map_from_its_code_and_the_person_marks_what_they_ha
         serde_json::from_slice(&fs::read(host.state["project"]["map"].as_str().unwrap()).unwrap())
             .unwrap();
     assert!(
-        map["summary"].as_str().unwrap().ends_with("; reviewed."),
+        map["summary"].as_str().unwrap().ends_with("，已经看过。"),
         "{}",
         map["summary"]
     );
     assert_eq!(map["version"], "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn rebuilt_drafts_use_the_external_maps_folder_and_reject_redirects() {
+    let Some(engine) = engine() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce(tmp.path());
+    let original = project(&root);
+    let repo = root.join("repo");
+    let before = fs::read(&original).unwrap();
+    let maps = root.join("external");
+    let output = maps.join("rebuilt-maps");
+    fs::create_dir(&maps).unwrap();
+    let mut host = Host::start_with(
+        &root,
+        &[
+            ("ARCHMAP_DESKTOP_STATE", Path::new("")),
+            ("COEVON_HOME", &root.join("home")),
+            ("COEVON_MAPS", &maps),
+            ("COEVON_CBM", &engine),
+        ],
+    );
+    host.call("openProject", json!({"map":original,"repo":repo}))
+        .unwrap();
+    let params = json!({"copyFrom":{"map":original,"repo":repo},"aside":true});
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &output).unwrap();
+    assert!(host.call("draftFromCode", params.clone()).is_err());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(&output).unwrap();
+
+    let request = host.call("draftFromCode", params).unwrap();
+    host.until("external draft", |h| {
+        let c = &h.state["creating"];
+        c["asked"] == request["asked"] && c["state"] != "reading"
+    });
+    let c = &host.state["creating"];
+    assert_eq!(c["state"], "done", "{c}");
+    assert!(dunce(Path::new(c["map"].as_str().unwrap())).starts_with(output));
+    assert!(!root.join("home/state/rebuilt-maps").exists());
+    assert_eq!(fs::read(original).unwrap(), before);
 }
 
 #[test]
@@ -3688,12 +3734,13 @@ fn rebuilding_a_map_opens_a_separate_draft_and_keeps_the_original() {
     assert_eq!(host.state["project"]["map"], c["map"]);
 
     // While a rebuild is in the background, keep showing the selected original.
+    host.call("setLanguage", json!({"code": "es"})).unwrap();
     host.call("openProject", json!({"map":original,"repo":repo}))
         .unwrap();
     let request = host
         .call(
             "draftFromCode",
-            json!({"copyFrom":{"map":original,"repo":repo},"aside":true}),
+            json!({"copyFrom":{"map":original,"repo":repo},"aside":true,"mapLanguage":"auto"}),
         )
         .unwrap();
     host.until("rebuilt copy in the background", |h| {
@@ -3710,7 +3757,7 @@ fn rebuilding_a_map_opens_a_separate_draft_and_keeps_the_original() {
         original
     );
     let doc: Value = serde_json::from_slice(&fs::read(&second).unwrap()).unwrap();
-    assert_eq!(doc["version"], "Draft");
+    assert_eq!(doc["version"], "Borrador");
     assert_eq!(fs::read(&original).unwrap(), bytes);
 }
 

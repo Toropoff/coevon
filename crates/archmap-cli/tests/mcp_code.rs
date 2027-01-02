@@ -701,23 +701,33 @@ fn first_map_for_agents_accepts_a_language_and_defaults_to_english() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let english = cli(&[]);
-    let chinese = cli(&["--lang", "zh-CN"]);
     assert_eq!(english["version"], "Draft");
-    assert_eq!(chinese["version"], "草图");
     assert_eq!(english["stages"][0]["nodes"][0]["title"], "main");
     let path = tmp.path().join("map.json");
     fs::write(&path, english.to_string()).unwrap();
-    let replies = exchange(
-        &repo,
-        &path,
-        &[
-            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
-            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"first_map","arguments":{}}}),
-            json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"first_map","arguments":{"lang":"zh-CN"}}}),
-        ],
-    );
-    assert_eq!(replies.len(), 3);
-    for (reply, version) in replies[1..].iter().zip(["Draft", "草图"]) {
+    let languages = [
+        ("en", "Draft"),
+        ("zh-CN", "草图"),
+        ("ru", "Черновик"),
+        ("fr", "Ébauche"),
+        ("es", "Borrador"),
+        ("ar", "مسودة"),
+    ];
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"first_map","arguments":{}}}),
+    ];
+    for (code, version) in languages {
+        assert_eq!(cli(&["--lang", code])["version"], version);
+        requests.push(
+            json!({"jsonrpc":"2.0","method":"tools/call","id":requests.len(),
+            "params":{"name":"first_map","arguments":{"lang":code}}}),
+        );
+    }
+    let replies = exchange(&repo, &path, &requests);
+    assert_eq!(replies.len(), requests.len());
+    let expected = std::iter::once("Draft").chain(languages.map(|(_, version)| version));
+    for (reply, version) in replies[1..].iter().zip(expected) {
         let content = reply["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("unexpected MCP reply: {reply}"));

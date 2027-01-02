@@ -210,7 +210,7 @@ public struct WindowState {
         assembly = f.at("assembly")
         language = f["language"].word
         let savedMapLanguage = f["mapLanguage"].word
-        mapLanguage = Words.languages.first { $0.code == savedMapLanguage }?.code ?? "en"
+        mapLanguage = Words.languages.first { $0.code == savedMapLanguage }?.code ?? "auto"
         tips = f.at("tips")
     }
     public func save() {
