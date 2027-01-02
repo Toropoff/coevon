@@ -210,72 +210,6 @@ public sealed partial class ModulesView : UserControl
         return ((char)(int)s).ToString();
     }
 
-    // Stored map categories are also used by the scanner. Translate only their display labels.
-    static string KindLabel(string? value) => value switch
-    {
-        "环境变量" => Tr.T("modules-kind-environment-variable"),
-        "外部 HTTP" => Tr.T("modules-kind-external-http"),
-        "外部地址" => Tr.T("modules-kind-external-address"),
-        "外部服务" => Tr.T("modules-kind-external-service"),
-        "HTTP 客户端" => Tr.T("modules-kind-http-client"),
-        "对外接口" => Tr.T("modules-kind-public-interface"),
-        "HTTP 服务" => Tr.T("modules-kind-http-service"),
-        "数据库" => Tr.T("modules-kind-database"),
-        "数据表" => Tr.T("modules-kind-database-table"),
-        "数据" => Tr.T("modules-kind-data"),
-        "外设" => Tr.T("modules-kind-peripheral"),
-        "宿主扩展点" => Tr.T("modules-kind-host-extension"),
-        "MCP 服务" => Tr.T("modules-kind-mcp"),
-        "命令行入口" => Tr.T("modules-kind-cli"),
-        "脚本" => Tr.T("modules-kind-script"),
-        "开发流程" => Tr.T("modules-kind-workflow"),
-        "插件入口点" => Tr.T("modules-kind-plugin-entry"),
-        "设备树节点" => Tr.T("modules-kind-device-tree"),
-        "服务" => Tr.T("modules-kind-service"),
-        "进程" => Tr.T("modules-kind-process"),
-        "后台上下文" => Tr.T("modules-kind-background"),
-        "扩展上下文" => Tr.T("modules-kind-extension-context"),
-        "内容脚本" => Tr.T("modules-kind-content-script"),
-        "扩展页面" => Tr.T("modules-kind-extension-page"),
-        "浏览器 API" => Tr.T("modules-kind-browser-api"),
-        "宿主 API" => Tr.T("modules-kind-host-api"),
-        "站点访问" => Tr.T("modules-kind-site-access"),
-        "命令" => Tr.T("modules-kind-command"),
-        "扩展宿主" => Tr.T("modules-kind-extension-host"),
-        "视图" => Tr.T("modules-kind-view"),
-        "自定义编辑器" => Tr.T("modules-kind-custom-editor"),
-        "设置" => Tr.T("modules-kind-settings"),
-        "配置" => Tr.T("modules-kind-config"),
-        "语言" => Tr.T("modules-kind-language"),
-        "快捷键" => Tr.T("modules-kind-shortcut"),
-        "插件主类" => Tr.T("modules-kind-plugin-class"),
-        "主线程" => Tr.T("modules-kind-main-thread"),
-        "界面" => Tr.T("modules-kind-ui"),
-        "Agent 扩展" => Tr.T("modules-kind-agent-extension"),
-        "斜杠命令" => Tr.T("modules-kind-slash-command"),
-        "子 Agent" => Tr.T("modules-kind-subagent"),
-        "钩子" => Tr.T("modules-kind-hook"),
-        "时钟" => Tr.T("modules-kind-clock"),
-        "系统" => Tr.T("modules-kind-system"),
-        "中断控制器" => Tr.T("modules-kind-interrupt-controller"),
-        "串口" => Tr.T("modules-kind-serial"),
-        "外部 Flash" => Tr.T("modules-kind-flash"),
-        "存储" => Tr.T("modules-kind-storage"),
-        "定时器" => Tr.T("modules-kind-timer"),
-        "以太网" => Tr.T("modules-kind-ethernet"),
-        "存储卡" => Tr.T("modules-kind-memory-card"),
-        "外部存储" => Tr.T("modules-kind-external-memory"),
-        "音频" => Tr.T("modules-kind-audio"),
-        "显示" => Tr.T("modules-kind-display"),
-        "摄像头" => Tr.T("modules-kind-camera"),
-        "看门狗" => Tr.T("modules-kind-watchdog"),
-        "实时时钟" => Tr.T("modules-kind-rtc"),
-        "计算单元" => Tr.T("modules-kind-compute"),
-        "中间件" => Tr.T("modules-kind-middleware"),
-        "调试与时基" => Tr.T("modules-kind-debug-timebase"),
-        _ => value ?? "",
-    };
-
     public void SetData(MapData d)
     {
         var switched = !SameMap(bound?.MapPath, d.MapPath);
@@ -292,7 +226,7 @@ public sealed partial class ModulesView : UserControl
         var groups = new List<ModuleGroup>();
         foreach (var grp in d.Modules.GroupBy(m => string.IsNullOrEmpty(m.Group) ? Tr.T("chat-other") : m.Group!))
         {
-            var g = new ModuleGroup { Name = KindLabel(grp.Key) };
+            var g = new ModuleGroup { Name = Tr.ModuleKindLabel(grp.Key) };
             foreach (var m in grp)
             {
                 var facts = new List<string>();
@@ -304,7 +238,7 @@ public sealed partial class ModulesView : UserControl
                 var users = d.Users[m.Id];
                 var item = new ModuleItem
                 {
-                    Id = m.Id, Name = m.Name, Kind = KindLabel(m.Kind), What = m.What ?? "", Glyph = GlyphFor(m),
+                    Id = m.Id, Name = m.Name, Kind = Tr.ModuleKindLabel(m.Kind), What = m.What ?? "", Glyph = GlyphFor(m),
                     Facts = string.Join(" · ", facts),
                     UsedBy = users.Count == 0 ? Tr.T("layout-used-by-no-step") : Tr.T("modules-text-3", ("count", users.Count), ("join", string.Join(Tr.T("list-sep"), users.Take(4).Select(u => u.Step))), ("users", (users.Count > 4 ? Tr.T("main-others") : ""))),
                 };
